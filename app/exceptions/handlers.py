@@ -3,18 +3,33 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse, Response
 import uuid
-from bili_common.exceptions import http_status_for_code
+from bili_common.core.error_push import (
+    format_exception_text,
+    schedule_server_error_push,
+    severity_of_code,
+    should_push_code,
+)
+from bili_common.exceptions import (
+    BUSINESS_CODE_HTTP_STATUS,
+    SERVER_ERROR_HTTP_STATUS,
+    http_status_for_code,
+)
 from bili_common.models.response import StandardResponse
 from bili_common.models.response_code import ResponseCode
 
 
 def _status_for_biz_code(code: int | None) -> int:
-    """业务码 → 对外 HTTP 状态码（业务码 → 200；HTTP 语义码 400~599 → 同值）。
+    """业务码 → 对外 HTTP 状态码（4xx 与业务码 → 200；500~599 → 同值）。
 
-    契约见 bili_common 模块说明与 docs/response-code-design.md：
-    业务失败由 body 的 `code` 表达，HTTP 非 200 只用于 HTTP 层语义。
+    契约见 bili_common 模块说明与 docs/response-code-design.md §8：
+    业务失败由 body 的 `code` 表达，HTTP 非 200 只留给「真正的报错」（5xx）。
     """
     return http_status_for_code(code)
+
+
+def _http_status_for_exception(status_code: int) -> int:
+    """HTTP 异常状态码收敛：< 500 → 200，>= 500 原样保留。"""
+    return status_code if status_code >= SERVER_ERROR_HTTP_STATUS else BUSINESS_CODE_HTTP_STATUS
 
 
 from app.models.consts.enums import ConfigRunningModeEnum
@@ -28,8 +43,14 @@ from app.models.common.exceptions.base_exception import (
 from loguru import logger
 
 
-async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> Response:
-    """处理HTTP异常，如404等"""
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    """处理HTTP异常，如 404 等。
+
+    契约（docs/response-code-design.md §8）：< 500 的 HTTP 异常（未登录 / 无权限 /
+    路由不存在 / 方法不允许 / 限流…）一律收敛为 **HTTP 200**，业务结果由 body 的
+    `code` 表达；只有 >= 500 保留状态码。是否推送由 `ERROR_PUSH_MIN_STATUS`
+    （默认 500）判定，调低后 4xx 也会告警。
+    """
     if exc.status_code == 404:
         response = StandardResponse(
             code=ResponseCode.NOT_FOUND, data=None, msg="API endpoint not found"
@@ -49,16 +70,36 @@ async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> Res
 
         response = StandardResponse(code=code, data=data, msg=msg)
 
-    return JSONResponse(content=response.model_dump(), status_code=exc.status_code)
+    http_status = _http_status_for_exception(exc.status_code)
+    if http_status >= SERVER_ERROR_HTTP_STATUS:
+        tb_text = format_exception_text(exc)
+        logger.error(
+            f"HTTP {exc.status_code} error: {exc.detail} "
+            f"[{request.method} {request.url.path}]\n{tb_text}"
+        )
+    else:
+        tb_text = ""
+    # 推送与 HTTP 状态码解耦：默认只有 5xx 推，调低 ERROR_PUSH_MIN_STATUS 后 4xx 也推
+    if should_push_code(exc.status_code):
+        schedule_server_error_push(
+            status=severity_of_code(exc.status_code),
+            method=request.method,
+            path=request.url.path,
+            detail=f"HTTP {exc.status_code}: {exc.detail}",
+            traceback_text=tb_text,
+            amqp_url=settings.rabbitmq_url,
+        )
+
+    return JSONResponse(content=response.model_dump(), status_code=http_status)
 
 
 async def validation_exception_handler(
-    _: Request, exc: RequestValidationError
+    request: Request, exc: RequestValidationError
 ) -> Response:
     """处理请求验证异常
 
-    与 bili_common 契约对齐：参数校验失败统一 HTTP 400 + `code = INVALID_PARAM(400)`。
-    （此前返回 HTTP 422 但 body.code = 400，同一项目出现两套契约，改为与公共包一致。）
+    与 bili_common 契约对齐：参数校验失败返回 **HTTP 200** + `code = INVALID_PARAM(400)`。
+    是否推送由 `ERROR_PUSH_MIN_STATUS` 决定（默认 500 不推，调到 400 才推）。
     """
     logger.exception(f"Request validation failed: {exc.errors()}")
     response = StandardResponse(
@@ -67,16 +108,26 @@ async def validation_exception_handler(
         msg=f"请求参数验证失败: {exc.errors()}",
     )
 
+    if should_push_code(ResponseCode.INVALID_PARAM):
+        schedule_server_error_push(
+            status=severity_of_code(ResponseCode.INVALID_PARAM),
+            method=request.method,
+            path=request.url.path,
+            detail=f"请求参数验证失败: {exc.errors()}",
+            amqp_url=settings.rabbitmq_url,
+        )
+
     return JSONResponse(
-        content=response.model_dump(), status_code=ResponseCode.INVALID_PARAM
+        content=response.model_dump(), status_code=BUSINESS_CODE_HTTP_STATUS
     )
 
 
-async def custom_exception_handler(_: Request, exc: CustomBaseException) -> Response:
+async def custom_exception_handler(request: Request, exc: CustomBaseException) -> Response:
     """处理自定义业务异常
 
-    HTTP 状态码按业务码推导（业务码 → 200；HTTP 语义码 400~599 → 同值），
-    业务失败由 body 的 `code` 表达 —— 详见 docs/response-code-design.md。
+    HTTP 状态码按业务码推导（4xx 与业务码 → 200；500~599 → 同值），
+    业务失败由 body 的 `code` 表达 —— 详见 docs/response-code-design.md §8。
+    是否推送由 `ERROR_PUSH_MIN_STATUS`（默认 500）按业务码等级判定。
     """
     code = exc.code or ResponseCode.INTERNAL_ERROR
     response = StandardResponse(
@@ -85,14 +136,28 @@ async def custom_exception_handler(_: Request, exc: CustomBaseException) -> Resp
         msg=exc.msg or "Error occurred",
     )
 
+    declared_status = getattr(exc, "http_status", None)
+    status_code = _http_status_for_exception(declared_status or _status_for_biz_code(code))
+    if should_push_code(code):
+        schedule_server_error_push(
+            status=severity_of_code(code),
+            method=request.method,
+            path=request.url.path,
+            detail=f"{type(exc).__name__} (code={code}): {exc.msg}",
+            amqp_url=settings.rabbitmq_url,
+        )
+
     return JSONResponse(
         content=response.model_dump(),
-        status_code=getattr(exc, "http_status", None) or _status_for_biz_code(code),
+        status_code=status_code,
     )
 
 
-async def global_exception_handler(_: Request, exc: Exception) -> Response:
-    """处理所有未捕获的异常，特别优化数据库连接丢失处理"""
+async def global_exception_handler(request: Request, exc: Exception) -> Response:
+    """处理所有未捕获的异常，特别优化数据库连接丢失处理
+
+    未捕获异常属「真正的报错」：HTTP 500 / 503 + 推送 pushme 告警。
+    """
 
     # 生成错误ID用于追踪
     error_id = str(uuid.uuid4())
@@ -152,6 +217,17 @@ async def global_exception_handler(_: Request, exc: Exception) -> Response:
         f"Server Error (ID: {error_id}): {error_details['error_type']}: {error_details['error_message']}\n{error_details['traceback']}"
     )
 
+    # 真正的报错（5xx）：按最低推送等级决定是否推送（fire-and-forget，不阻塞响应）
+    if should_push_code(status_code):
+        schedule_server_error_push(
+            status=severity_of_code(status_code),
+            method=request.method,
+            path=request.url.path,
+            detail=f"{error_details['error_type']}: {error_details['error_message']} (error_id={error_id})",
+            traceback_text=error_details["traceback"],
+            amqp_url=settings.rabbitmq_url,
+        )
+
     # 在开发环境下，将错误详情添加到data中（自定义异常除外）
     if settings.RUNNING_MODE == ConfigRunningModeEnum.DEV and not is_custom_exception:
         response_data = {
@@ -174,14 +250,24 @@ async def global_exception_handler(_: Request, exc: Exception) -> Response:
     return JSONResponse(content=response.model_dump(), status_code=status_code)
 
 
-async def database_connection_handler(_: Request, exc: Exception) -> Response:
-    """专门的数据库连接错误处理器"""
+async def database_connection_handler(request: Request, exc: Exception) -> Response:
+    """专门的数据库连接错误处理器（依赖故障属真正的报错：503 + 推送告警）"""
     error_id = str(uuid.uuid4())
     is_connection_lost = "Lost connection" in str(
         exc
     ) or "MySQL server has gone away" in str(exc)
 
     logger.warning(f"Database connection error (ID: {error_id}): {exc}")
+
+    if should_push_code(503):
+        schedule_server_error_push(
+            status=severity_of_code(503),
+            method=request.method,
+            path=request.url.path,
+            detail=f"数据库连接异常: {type(exc).__name__}: {exc} (error_id={error_id})",
+            traceback_text=format_exception_text(exc),
+            amqp_url=settings.rabbitmq_url,
+        )
 
     response_data = {
         "error_id": error_id,

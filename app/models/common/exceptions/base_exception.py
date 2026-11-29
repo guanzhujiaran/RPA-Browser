@@ -29,7 +29,8 @@ class BrowserIdNotBeloneToUserException(BaseException):
 
 
 # 注意：未登录异常已统一收敛到 bili_common.exceptions.NotLoggedInException
-# （业务码 -101 + HTTP 401），本项目不再自定义，避免与公共包产生码值/HTTP 状态分歧。
+# （业务码 -101 + HTTP 200，见 docs/response-code-design.md §8），本项目不再自定义，
+# 避免与公共包产生码值/HTTP 状态分歧。
 
 
 class InvalidUIDException(BaseException):

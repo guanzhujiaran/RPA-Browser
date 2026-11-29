@@ -47,6 +47,7 @@ from app.services.execution.workflow_scheduler import (
 from app.services.execution.workflow_runner import (
     finalize_run_after_task,
     launch_workflow_run,
+    resume_run_record,
 )
 from app.services.execution.cancellation import cancellation_registry
 from app.services.execution.run_tasks import workflow_run_tasks
