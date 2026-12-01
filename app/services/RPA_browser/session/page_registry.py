@@ -18,6 +18,12 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from app.services.RPA_browser.session.page_health import (
+    attach_crash_watcher,
+    is_usable,
+    recover_page,
+)
+
 if TYPE_CHECKING:  # pragma: no cover - 仅类型标注
     from botright.playwright_mock import Page
 
@@ -60,14 +66,11 @@ class SessionPages:
         return self._condition
 
     def alive_pages(self) -> list[Page]:
-        """仍存活的页面（含未登记的、用户手动打开的页）。"""
+        """仍可用的页面（已关闭或已崩溃的都不算）。"""
         pages: list[Page] = []
         for entry in list(self.entries.values()):
-            try:
-                if not entry.page.is_closed():
-                    pages.append(entry.page)
-            except Exception:  # noqa: BLE001 - 页面已销毁
-                continue
+            if is_usable(entry.page):
+                pages.append(entry.page)
         return pages
 
 
@@ -81,27 +84,124 @@ class PageRegistry:
 
     def bind_main(self, key: SessionKey, page: Page) -> None:
         """把会话当前页绑定为默认别名 ``main``（运行开始时调用，不属于运行）。"""
+        attach_crash_watcher(page)
         session = self._sessions.setdefault(key, SessionPages())
         session.entries[DEFAULT_PAGE_ALIAS] = PageEntry(
             alias=DEFAULT_PAGE_ALIAS, page=page, owner_run_id=""
         )
 
     def get(self, key: SessionKey, alias: str) -> Page | None:
-        """按别名取页面；不存在或已关闭返回 None。"""
+        """按别名取页面；不存在 / 已关闭 / **已崩溃** 返回 None。"""
         session = self._sessions.get(key)
         if session is None:
             return None
         entry = session.entries.get(alias)
         if entry is None:
             return None
-        try:
-            if entry.page.is_closed():
-                session.entries.pop(alias, None)
-                return None
-        except Exception:  # noqa: BLE001 - 页面已销毁
+        if not is_usable(entry.page):
             session.entries.pop(alias, None)
             return None
         return entry.page
+
+    async def resolve(
+        self,
+        key: SessionKey,
+        alias: str,
+        *,
+        fallback: Page | None = None,
+        owner_run_id: str = "",
+    ) -> Page | None:
+        """取别名对应的**可用**页面，页面崩溃时自愈（动作执行前统一走这里）。
+
+        自愈顺序刻意「先回退、后重建」，避免一次崩溃就无限建页：
+
+        1. 登记页可用 → 直接返回；
+        2. 登记页不可用、``fallback``（调用方手里的会话当前页）可用 → 用 fallback
+           重绑别名；这一步覆盖「会话已换新页、注册表还指着旧页」的情况；
+        3. 两者都不可用 → 在登记页的 context 下重建页面并重绑别名；
+        4. context 也没了（浏览器被关闭）→ 返回 None，由调用方报明确错误。
+
+        Args:
+            key: 会话键 ``(mid, browser_id)``。
+            alias: 页面别名（默认 ``main``）。
+            fallback: 调用方持有的页面，注册表无可用页时作为兜底。
+            owner_run_id: 新建登记时的归属运行 ID。
+
+        Returns:
+            可安全下发的页面；没有可用页面时返回 None。
+        """
+        session = self._sessions.setdefault(key, SessionPages())
+        entry = session.entries.get(alias)
+
+        if entry is not None and is_usable(entry.page):
+            return entry.page
+
+        if is_usable(fallback):
+            attach_crash_watcher(fallback)
+            session.entries[alias] = PageEntry(
+                alias=alias,
+                page=fallback,
+                owner_run_id=entry.owner_run_id if entry is not None else owner_run_id,
+            )
+            if entry is not None:
+                logger.warning(
+                    f"[PageRegistry] 别名 {alias} 登记的页面不可用，"
+                    f"已回退到调用方页面: session={key}"
+                )
+            return fallback
+
+        # 两者都不可用：用登记页（登记已被清理时用调用方页面）作为重建源。
+        # 崩溃页虽然不能操作，但它的 context 通常还活着，足够建一个新页面。
+        source = entry.page if entry is not None else fallback
+        if source is None:
+            return None
+
+        recovered = await recover_page(source)
+        if recovered is None:
+            if entry is not None:
+                session.entries.pop(alias, None)
+            return None
+        session.entries[alias] = PageEntry(
+            alias=alias,
+            page=recovered,
+            owner_run_id=entry.owner_run_id if entry is not None else owner_run_id,
+        )
+        await self._notify(session)
+        return recovered
+
+    def set_page(
+        self,
+        key: SessionKey,
+        alias: str,
+        page: Page,
+        *,
+        owner_run_id: str = "",
+    ) -> None:
+        """把别名直接指向给定页面（重建后回写；别名不存在则新建登记）。"""
+        attach_crash_watcher(page)
+        session = self._sessions.setdefault(key, SessionPages())
+        entry = session.entries.get(alias)
+        session.entries[alias] = PageEntry(
+            alias=alias,
+            page=page,
+            owner_run_id=entry.owner_run_id if entry is not None else owner_run_id,
+        )
+
+    def replace_page(self, old: Page, new: Page) -> int:
+        """把所有仍指向 ``old`` 的别名改指 ``new``（动作层重建后回写注册表）。
+
+        Returns:
+            受影响的别名数量。
+        """
+        replaced = 0
+        for session in self._sessions.values():
+            for entry in session.entries.values():
+                if entry.page is old:
+                    entry.page = new
+                    replaced += 1
+        if replaced:
+            logger.info(f"[PageRegistry] 重建页面后重绑别名: {replaced} 个")
+        return replaced
 
     def list_aliases(self, key: SessionKey, run_id: str | None = None) -> list[str]:
         """列出别名（可按归属运行过滤）。"""
@@ -157,6 +257,7 @@ class PageRegistry:
                 raise PageRegistryError(getattr(result, "reason", "URL 安全校验未通过"))
 
         page = await opener.context.new_page()
+        attach_crash_watcher(page)
         try:
             await page.bring_to_front()
         except Exception as exc:  # noqa: BLE001 - 激活失败不影响使用
@@ -291,6 +392,7 @@ class PageRegistry:
         )
 
         page = await opener.context.new_page()
+        attach_crash_watcher(page)
         try:
             await page.bring_to_front()
         except Exception as exc:  # noqa: BLE001 - 激活失败不影响使用

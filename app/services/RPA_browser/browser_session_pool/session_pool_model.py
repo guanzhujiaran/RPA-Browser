@@ -31,6 +31,10 @@ from app.services.RPA_browser.fingerprint.browser_fingerprint_service import (
 from pydantic import computed_field
 from app.config import settings
 from app.services.RPA_browser.webrtc.stream_manager import WebRTCStreamManager
+from app.services.RPA_browser.session.page_health import (
+    attach_crash_watcher,
+    is_usable,
+)
 from loguru import logger
 
 # 🔑 全局锁字典，用于保护浏览器创建过程（key: f"{mid}_{browser_id}"）
@@ -425,6 +429,8 @@ class WebRTCEnabledSession(SessionInfo):
         await self._enforce_page_limit()
 
         page = await self.browser_context.new_page()
+        # 崩溃监听必须在页面刚创建时挂上：crash 事件是 Playwright 唯一的主动信号
+        attach_crash_watcher(page)
         # 禁用下载功能
         self._disable_downloads(page)
         self.logger.info(
@@ -582,19 +588,23 @@ class WebRTCEnabledSession(SessionInfo):
             return False
 
     async def get_current_page(self) -> Page:
-        """获取当前活动页面并确保已注入插件"""
+        """获取当前活动页面并确保已注入插件。
+
+        只有「未关闭且未崩溃」的页面才算可用：renderer 崩溃后 ``is_closed()``
+        仍返回 False，把崩溃页当当前页下发会让后续步骤全部在死页面上失败。
+        """
         all_pages = self.browser_context.pages if self.browser_context else []
 
         if not all_pages:
             # 没有页面，创建新页面
             return await self.__new_page()
 
-        # 查找第一个未关闭且可用的页面
+        # 查找第一个未关闭且未崩溃的页面
         for page in all_pages:
-            if not page.is_closed():
+            if is_usable(page):
                 return page
 
-        # 所有页面都关闭了，创建新页面
+        # 所有页面都关闭 / 崩溃了，创建新页面
         return await self.__new_page()
 
     async def _get_page(self):

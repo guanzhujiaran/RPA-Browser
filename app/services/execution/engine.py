@@ -71,7 +71,15 @@ from app.services.execution.actions.base import (
 )
 from app.services.execution.action_registry import action_registry
 from app.services.RPA_browser.session.live_service import live_service
-from app.services.RPA_browser.session.page_registry import page_registry
+from app.services.RPA_browser.session.page_health import (
+    is_crash_error,
+    is_usable,
+    recover_page,
+)
+from app.services.RPA_browser.session.page_registry import (
+    DEFAULT_PAGE_ALIAS,
+    page_registry,
+)
 from app.models.execution.request_params import (
     ExecutionRequest,
     ActionExecutionRequest,
@@ -431,22 +439,32 @@ class ExecutionEngine:
         else:
             composite_display_name = None
 
-        # 页面别名：步骤可用 params.page 指定在哪个页面执行（见多页面计划书）
-        resolved_page = page
-        page_alias = merged.get("page")
-        if page_alias:
+        # 页面别名：步骤可用 params.page 指定在哪个页面执行（见多页面计划书）。
+        # 一律经注册表解析（默认别名 main）：页面崩溃 / 被关闭时在这里自愈重建，
+        # 否则一次 renderer 崩溃会让剩余步骤全部在死页面上秒失败（Page crashed）。
+        page_alias = str(merged.get("page") or DEFAULT_PAGE_ALIAS)
+        try:
             registry_key = (int(mid), int(browser_id or 0))
-            if str(page_alias) == "main" and page_registry.get(registry_key, "main") is None:
-                # 单动作执行 / 调试入口没有走 run_workflow 的绑定逻辑，这里兜底
-                page_registry.bind_main(registry_key, page)
-            resolved_page = page_registry.get(registry_key, str(page_alias))
-            if resolved_page is None:
-                return self._fail(
-                    f"页面 {page_alias!r} 不存在或已关闭（请先 open_page 或检查别名）",
-                    action_id,
-                    start,
-                    replaced_params=merged,
-                )
+        except (TypeError, ValueError):
+            # 会话标识不合法（MCP / 调试入口可能传空）：不做注册表自愈，但也不能下发死页面
+            registry_key = None
+        if registry_key is not None:
+            resolved_page = await page_registry.resolve(
+                registry_key,
+                page_alias,
+                fallback=page,
+                owner_run_id=execution_id or "",
+            )
+        else:
+            resolved_page = page if is_usable(page) else None
+        if resolved_page is None:
+            return self._fail(
+                f"页面 {page_alias!r} 不存在或已关闭"
+                f"（浏览器可能已退出，请重新打开浏览器或检查别名）",
+                action_id,
+                start,
+                replaced_params=merged,
+            )
 
         action: BaseAction = action_class.new_action(
             mid=mid,
@@ -491,6 +509,20 @@ class ExecutionEngine:
             logger.info(f"▶ 执行: {action.action_name} ({action_id})")
             result = await action.execute()
 
+            # 动作内部把崩溃收敛成了失败结果（wait / navigate 等）：重建页面后重试一次，
+            # 让「一次 renderer 崩溃」不至于中断整轮运行
+            if not result.success and is_crash_error(result.error):
+                retried = await self._retry_after_page_crash(
+                    action,
+                    registry_key=registry_key,
+                    page_alias=page_alias,
+                    owner_run_id=execution_id or "",
+                    current_page=resolved_page,
+                    action_id=action_id,
+                )
+                if retried is not None:
+                    result = retried
+
             result.execution_time = time.time() - start
             result.action_id = action_id
             result.action_name = composite_display_name or action.action_name
@@ -504,6 +536,22 @@ class ExecutionEngine:
             )
 
         except Exception as e:
+            if is_crash_error(e):
+                retried = await self._retry_after_page_crash(
+                    action,
+                    registry_key=registry_key,
+                    page_alias=page_alias,
+                    owner_run_id=execution_id or "",
+                    current_page=resolved_page,
+                    action_id=action_id,
+                )
+                if retried is not None:
+                    retried.execution_time = time.time() - start
+                    retried.action_id = action_id
+                    retried.action_name = composite_display_name or action.action_name
+                    retried.replaced_params = merged
+                    return retried
+
             logger.error(f"操作失败: {action_id} - {e}")
             result = self._fail(
                 str(e), action_id, start, action.action_name, replaced_params=merged
@@ -512,6 +560,43 @@ class ExecutionEngine:
             # 只带 str(e) 看不出炸点，MCP 按 execution_id 排查需要 traceback。
             result.logs.append(traceback.format_exc())
             return result
+
+    async def _retry_after_page_crash(
+        self,
+        action: BaseAction,
+        *,
+        registry_key: tuple[int, int] | None,
+        page_alias: str,
+        owner_run_id: str,
+        current_page: Page,
+        action_id: str,
+    ) -> ActionResult | None:
+        """页面崩溃后重建页面并重试该动作**一次**。
+
+        - 重建后把注册表别名与动作实例都指向新页，后续步骤不会再拿回死页面；
+        - 重试只做一次：再崩说明是浏览器级问题（内存耗尽 / 渲染异常），继续建页只会堆积；
+        - 返回 None 表示没能重试，调用方保留首次失败结果，避免掩盖真实错误。
+        """
+        new_page = await recover_page(current_page)
+        if new_page is None:
+            logger.error(
+                f"[ExecutionEngine] 页面崩溃且无法重建（浏览器可能已退出）: {action_id}"
+            )
+            return None
+
+        page_registry.replace_page(current_page, new_page)
+        if registry_key is not None:
+            page_registry.set_page(
+                registry_key, page_alias, new_page, owner_run_id=owner_run_id
+            )
+        action.page = new_page
+
+        logger.warning(f"[ExecutionEngine] 页面已崩溃，重建后重试一次: {action_id}")
+        try:
+            return await action.execute()
+        except Exception as exc:  # noqa: BLE001 - 重试失败按原逻辑收敛为失败结果
+            logger.error(f"[ExecutionEngine] 崩溃重建后重试仍失败: {action_id} - {exc}")
+            return None
 
     # ═══════════════ 工具方法 ─────────────────────────────────
 

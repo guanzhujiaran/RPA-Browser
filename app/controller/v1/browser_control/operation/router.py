@@ -30,6 +30,7 @@ from app.models.common.exceptions.base_exception import (
     InvalidParamException,
 )
 from app.models.router.router_prefix import BrowserControlRouterPath
+from app.services.RPA_browser.session.page_health import is_usable, recover_page
 from app.models.runtime.browser_operation import (
     BrowserInfoResponse,
     ClearLoginStateBatchItemResult,
@@ -390,6 +391,22 @@ async def open_page(
     else:
         page = session.get_page(request.page_index)
         page_index = request.page_index
+
+    # renderer 崩溃后 Page 对象不可再操作（is_closed 仍为 False，goto 直接 Page crashed），
+    # 先在同 context 重建页面（并直接导航到目标地址），再回填新的页面索引
+    if not is_usable(page):
+        logger.warning("[open_page] 目标页面已崩溃，重建后继续打开")
+        page = await recover_page(page, restore_url=request.url)
+        if page is None:
+            return error_response(
+                ResponseCode.BAD_REQUEST,
+                "页面已崩溃且无法重建（浏览器可能已退出），请重新打开浏览器",
+            )
+        all_pages = session.all_pages
+        page_index = all_pages.index(page) if page in all_pages else page_index
+        return success_response(
+            {"page_index": page_index, "url": request.url, "message": "页面已重建并打开"}
+        )
 
     await page.goto(request.url)
 

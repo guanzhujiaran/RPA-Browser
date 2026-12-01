@@ -50,6 +50,8 @@ from app.services.execution.locator import (
 )
 from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 
+from app.services.RPA_browser.session.page_health import is_crash_error, mark_crashed
+
 
 class ClickAction(BaseAction[ClickParams]):
     """点击操作"""
@@ -491,10 +493,21 @@ class WaitAction(BaseAction[WaitParams]):
                 action_name=self.metadata.name,
             )
         except Exception as e:
+            # 页面崩溃 / 上下文关闭**不是**「等待未命中」：必须让上游知道页面已不可用。
+            # wait 被大量用作状态探针（元素出现=已点赞/已关注…），若这里继续返回
+            # success=True，上游会以为页面正常，后续步骤全部落在死页面上秒失败
+            # （实测：renderer 崩溃后每条 navigate 都是 0s 的 Page crashed）。
+            crashed = is_crash_error(e)
+            if crashed:
+                mark_crashed(self.page, reason=f"WaitAction: {target_desc}")
             return ActionResult(
-                success=True,
-                error=f"等待异常: {e}",
-                logs=[f"等待异常: 定位器 [{target_desc}] - {e}"],
+                success=not crashed,
+                error=f"等待异常: {e}" + ("（页面已崩溃，需重建页面）" if crashed else ""),
+                logs=[
+                    f"等待异常: 定位器 [{target_desc}] - {e}" + (
+                        "（页面已崩溃，需重建页面）" if crashed else ""
+                    )
+                ],
                 execution_time=time.time() - start_time,
                 action_id=self.metadata.id,
                 action_name=self.metadata.name,

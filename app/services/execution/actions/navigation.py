@@ -27,6 +27,12 @@ from app.models.execution.enums import NavigateModeEnum, UrlPatternTypeEnum
 from app.models.core.browser.security import SecurityCheckResult
 from app.config import settings
 from app.models.database.workflow.models import BuiltinActionType
+from app.services.RPA_browser.session.page_health import (
+    attach_crash_watcher,
+    is_crash_error,
+    recover_page,
+)
+from app.services.RPA_browser.session.page_registry import page_registry
 
 
 class URLSecurityChecker:
@@ -330,7 +336,10 @@ class NavigateAction(BaseAction[NavigateParams]):
 
             # 执行导航（SQLModel 已验证参数）
             goto_kwargs = {"wait_until": str(wait_until), "timeout": timeout}
-            response = await self.page.goto(url, **goto_kwargs)
+            response = await self._with_page_recovery(
+                lambda: self.page.goto(url, **goto_kwargs),
+                action_desc=f"goto {url}",
+            )
 
             return ActionResult(
                 success=True,
@@ -355,6 +364,32 @@ class NavigateAction(BaseAction[NavigateParams]):
                 ],
             )
 
+    async def _with_page_recovery(self, operation, *, action_desc: str):
+        """执行页面操作；页面已崩溃时**重建页面并重试一次**。
+
+        崩溃不是「导航失败」，而是「承载它的页面没了」：同一次运行里后续步骤仍然
+        拿着同一个 Page 对象，不重建的话每条导航都会 0s 失败（Page crashed）。
+
+        重试只做一次：重建后立刻再崩说明是浏览器级问题（内存 / 渲染异常），
+        继续重建只会堆积页面，交给上层按失败处理。
+        """
+        try:
+            return await operation()
+        except Exception as exc:
+            if not is_crash_error(exc):
+                raise
+            logger.warning(
+                f"[NavigateAction] {action_desc} 时页面已崩溃，重建后重试一次: {exc}"
+            )
+            old_page = self.page
+            recovered = await recover_page(old_page)
+            if recovered is None:
+                raise
+            # 注册表里的别名同步改指新页，避免下一步又把死页面取回来
+            page_registry.replace_page(old_page, recovered)
+            self.page = recovered
+            return await operation()
+
     async def _navigate_history(
         self, mode: NavigateModeEnum, timeout: float, start_time: float
     ) -> ActionResult[NavigateResult]:
@@ -365,11 +400,17 @@ class NavigateAction(BaseAction[NavigateParams]):
         """
         try:
             if mode is NavigateModeEnum.RELOAD:
-                response = await self.page.reload(timeout=timeout)
+                response = await self._with_page_recovery(
+                    lambda: self.page.reload(timeout=timeout), action_desc="reload"
+                )
             elif mode is NavigateModeEnum.BACK:
-                response = await self.page.go_back(timeout=timeout)
+                response = await self._with_page_recovery(
+                    lambda: self.page.go_back(timeout=timeout), action_desc="go_back"
+                )
             else:
-                response = await self.page.go_forward(timeout=timeout)
+                response = await self._with_page_recovery(
+                    lambda: self.page.go_forward(timeout=timeout), action_desc="go_forward"
+                )
 
             logger.info(
                 f"[NavigateAction] {mode.value} 完成: url={self.page.url} "
@@ -487,6 +528,8 @@ class NewPageAction(BaseAction[NewPageParams]):
 
             # 创建新页面
             new_page = await browser_context.new_page()
+            # 新页面同样挂崩溃监听：动作层 / 引擎层都靠这个标记识别死页面
+            attach_crash_watcher(new_page)
 
             # 🔑 激活新页面（bring to front）
             try:

@@ -13,6 +13,7 @@ from app.utils.http.proxy_utils import (
     resolve_browser_proxy_server,
 )
 from app.config import CONF
+from app.services.RPA_browser.session.page_health import attach_crash_watcher
 from botright.botright import Botright
 from loguru import logger
 from scripts.initd.install_ungoogled_chromium import ensure_appimage_extracted
@@ -111,8 +112,8 @@ class BaseUndetectedPlaywright:
             device_scale_factor=fingerprint_params.device_scale_factor,
             accept_downloads=False,
         )
-        await (
-            browser.new_page()
-        )  # 使用新的mock好的页面,直接调用new_page就行了,botright会自动处理关闭初始页面
+        # 使用新的 mock 好的页面，直接调用 new_page 就行了，botright 会自动处理关闭初始页面。
+        # 初始页往往就是后续工作流的 main 页，这里同样要挂崩溃监听。
+        attach_crash_watcher(await browser.new_page())
         yield browser
         await browser.close()
