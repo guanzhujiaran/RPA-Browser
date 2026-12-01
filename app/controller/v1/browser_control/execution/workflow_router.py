@@ -410,6 +410,8 @@ async def list_workflows(
                 is_verified=model.is_verified,
                 forks_count=model.forks_count,
                 forked_from_id=model.forked_from_id,
+                is_banned=model.is_banned,
+                ban_reason=model.ban_reason,
                 running_run_id=running_run_ids.get(model.workflow_id),
                 last_run_at=model.last_run_at,
                 last_run_status=model.last_run_status,
@@ -478,6 +480,8 @@ async def get_workflow_detail(
             is_verified=model.is_verified,
             forks_count=model.forks_count,
             forked_from_id=model.forked_from_id,
+            is_banned=model.is_banned,
+            ban_reason=model.ban_reason,
             last_run_at=model.last_run_at,
             last_run_status=model.last_run_status,
             last_run_success_count=model.last_run_success_count,
@@ -511,6 +515,14 @@ async def update_workflow(
     existing = await workflow_crud_svr.get_by_id(request.id)
     if not existing or str(existing.mid) != str(auth.mid):
         return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在或无权限")
+
+    # 被管理端下架封禁的工作流：作者不可编辑，也不能借「更新」把启用/公开打开
+    # （解封只能走管理端，见 docs/rpa-内容下架封禁计划书.md）
+    if existing.is_banned:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            f"该工作流已被下架封禁（原因：{existing.ban_reason or '未提供'}），无法修改",
+        )
 
     # publish 审批强制：把工作流公开到社区前，需已通过对应 publish 审批单（未通过保持 private）
     if request.is_public is True and not existing.is_public:
@@ -605,6 +617,8 @@ async def update_workflow(
             is_verified=model.is_verified,
             forks_count=model.forks_count,
             forked_from_id=model.forked_from_id,
+            is_banned=model.is_banned,
+            ban_reason=model.ban_reason,
             last_run_at=model.last_run_at,
             last_run_status=model.last_run_status,
             last_run_success_count=model.last_run_success_count,
@@ -905,6 +919,8 @@ async def get_workflow_forks(
             is_verified=f.is_verified,
             forks_count=f.forks_count,
             forked_from_id=f.forked_from_id,
+            is_banned=f.is_banned,
+            ban_reason=f.ban_reason,
             notify_inbox_on_start=f.notify_inbox_on_start,
             notify_inbox_on_end=f.notify_inbox_on_end,
             notify_push_on_start=f.notify_push_on_start,
@@ -1019,8 +1035,20 @@ async def run_saved_workflow(
     model = await workflow_crud_svr.get_by_id(request.id)
     if not model or str(model.mid) != str(mid):
         return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在或无权限")
+    # 治理状态优先：被封禁的工作流与动作都不允许运行
+    # （见 docs/rpa-内容下架封禁计划书.md；后台 precheck 也会兜一层）
+    if model.is_banned:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR, "该工作流已被下架封禁，无法运行"
+        )
     if not model.custom_action_id:
         return error_response(ResponseCode.BUSINESS_ERROR, "工作流未关联任何动作")
+    action_model = await action_crud_svr.get_by_action_id(model.custom_action_id)
+    if action_model is not None and action_model.is_banned:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            f"关联的动作已被下架封禁（原因：{action_model.ban_reason or '未提供'}）",
+        )
 
     await assert_approved("workflow", model.workflow_id, "execute")
 

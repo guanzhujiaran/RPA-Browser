@@ -179,6 +179,9 @@ class ActionCrudService:
             model = model_map.get(aid)
             if not model:
                 raise ActionNotFoundException(aid)
+            # 被封禁动作不可被任何工作流 / 动作引用执行（含作者本人）
+            if model.is_banned:
+                raise ActionNotAccessibleException(aid)
             if model.mid != mid_str and not model.is_public:
                 raise ActionNotAccessibleException(aid)
 
@@ -506,11 +509,18 @@ class ActionCrudService:
         - mid 为 None（未登录的游客）：只允许看到公开内容，private 恒为空；
           community / public / all 一律收敛为 is_public，verified 额外要求已认证；
         - mid 有值：按原有分支过滤（community 为全部公开内容，含作者本人）。
+
+        被管理端下架封禁的动作（``is_banned``）一律从**公开视图**排除
+        （public / community / verified 与游客视角）；作者自己的 private 视图保留，
+        让作者能看到「已被下架 + 原因」。见 docs/rpa-内容下架封禁计划书.md。
         """
+        visible = (CompositeActionModel.is_public == true()) & (
+            CompositeActionModel.is_banned == false()
+        )
         if mid is None:
             if filter_type == "private":
                 return query.where(false())
-            query = query.where(CompositeActionModel.is_public == true())
+            query = query.where(visible)
             if filter_type == "verified":
                 query = query.where(CompositeActionModel.is_verified == true())
             return query
@@ -518,16 +528,16 @@ class ActionCrudService:
         if filter_type == "private":  # private只检查是自己创建的就行了
             return query.where(CompositeActionModel.mid == str(mid))
         if filter_type == "public":
-            return query.where(CompositeActionModel.is_public == true())
+            return query.where(visible)
         if filter_type == "community":
-            # 社区广场不排除作者本人：已公开即可见（含自己公开的动作）
-            return query.where(CompositeActionModel.is_public == true())
+            # 社区广场不排除作者本人：已公开且未被封禁即可见（含自己公开的动作）
+            return query.where(visible)
         if filter_type == "verified":
-            return query.where(CompositeActionModel.is_verified == true())
-        return query.where(
-            (CompositeActionModel.mid == str(mid))
-            | (CompositeActionModel.is_public == true())
-        )
+            return query.where(
+                (CompositeActionModel.is_verified == true())
+                & (CompositeActionModel.is_banned == false())
+            )
+        return query.where((CompositeActionModel.mid == str(mid)) | visible)
 
     @staticmethod
     async def count_by_user(
@@ -866,8 +876,8 @@ class ActionCrudService:
                     id_map[src_action_id] = src_action_id
                     return src_action_id
 
-                # 第三方 Action 必须是公开的
-                if not original.is_public:
+                # 第三方 Action 必须是公开且未被管理端封禁的
+                if not original.is_public or original.is_banned:
                     from app.models.common.exceptions.base_exception import (
                         ActionNotAccessibleException,
                     )
@@ -1091,8 +1101,8 @@ class ActionCrudService:
                 )
                 upstream = upstream_result.first()
 
-                if not upstream or not upstream.is_public:
-                    # 上游已删除或私有化：保留当前副本不动，记录不可用
+                if not upstream or not upstream.is_public or upstream.is_banned:
+                    # 上游已删除 / 私有化 / 被管理端封禁：保留当前副本不动，记录不可用
                     if upstream:
                         unavailable_ids.append(upstream.action_id)
                     # 仍然递归处理当前 steps 里的子依赖（它们可能有独立的上游）
@@ -1214,8 +1224,8 @@ class ActionCrudService:
                 if str(upstream_child.mid) == mid_str:
                     return upstream_aid
 
-                # 必须公开
-                if not upstream_child.is_public:
+                # 必须公开且未被封禁
+                if not upstream_child.is_public or upstream_child.is_banned:
                     # 尝试找用户已有的旧 Fork 副本
                     existing_fork = await _find_forked_copy(upstream_child.id)
                     if existing_fork:
@@ -1436,20 +1446,27 @@ class ActionCrudService:
 
     @staticmethod
     def _apply_filter_type(mid: int, filter_type: str):
-        """根据 filter_type 构建可见性过滤条件，返回可直接用于 .where() 的条件"""
+        """根据 filter_type 构建可见性过滤条件，返回可直接用于 .where() 的条件
+
+        口径与 ``_apply_scope_filter`` 一致：被封禁（``is_banned``）的动作不进公开视图，
+        作者自己的 private 视图保留。
+        """
+        visible = (CompositeActionModel.is_public == true()) & (
+            CompositeActionModel.is_banned == false()
+        )
         if filter_type == "private":
             return CompositeActionModel.mid == str(mid)
         elif filter_type == "public":
-            return CompositeActionModel.is_public == true()
+            return visible
         elif filter_type == "community":
             # 与 _apply_scope_filter 的 community 口径保持一致：全部公开内容，含作者本人
-            return CompositeActionModel.is_public == true()
+            return visible
         elif filter_type == "verified":
-            return CompositeActionModel.is_verified == true()
-        else:
-            return (CompositeActionModel.mid == str(mid)) | (
-                CompositeActionModel.is_public == true()
+            return (CompositeActionModel.is_verified == true()) & (
+                CompositeActionModel.is_banned == false()
             )
+        else:
+            return (CompositeActionModel.mid == str(mid)) | visible
 
     @staticmethod
     async def search_tags_by_user(
@@ -1506,6 +1523,86 @@ class ActionCrudService:
             if keyword:
                 query = query.where(CompositeActionModel.name.ilike(f"%{keyword}%"))
             query = query.limit(limit)
+            result = await session.exec(query)
+            return list(result.all())
+
+    # ── 管理端（root）全量查询 ──────────────────────────────
+    # 见 docs/rpa-内容下架封禁计划书.md：管理端跨作者巡检 + 按封禁状态筛选。
+    # 与用户侧 _apply_scope_filter 的区别：不加任何 mid 归属限制，
+    # 也不因 is_public/is_banned 过滤（后者由管理端显式筛选条件决定）。
+
+    @staticmethod
+    def _apply_admin_filters(
+        query,
+        mid: int | None = None,
+        name: str | None = None,
+        is_public: bool | None = None,
+        is_enabled: bool | None = None,
+        is_banned: bool | None = None,
+    ):
+        """按管理端筛选条件收敛动作查询（不带任何默认归属限制）"""
+        if mid is not None:
+            query = query.where(CompositeActionModel.mid == str(mid))
+        if name:
+            query = query.where(
+                CompositeActionModel.name.ilike(f"%{name.strip()}%")
+            )
+        if is_public is not None:
+            query = query.where(CompositeActionModel.is_public == is_public)
+        if is_enabled is not None:
+            query = query.where(CompositeActionModel.is_enabled == is_enabled)
+        if is_banned is not None:
+            query = query.where(CompositeActionModel.is_banned == is_banned)
+        return query
+
+    @staticmethod
+    async def count_all(
+        mid: int | None = None,
+        name: str | None = None,
+        is_public: bool | None = None,
+        is_enabled: bool | None = None,
+        is_banned: bool | None = None,
+    ) -> int:
+        """统计全部用户的动作数量（管理端全量视图）"""
+        from sqlmodel import func
+
+        async with DatabaseSessionManager.async_session() as session:
+            query = select(func.count(CompositeActionModel.id))
+            query = ActionCrudService._apply_admin_filters(
+                query, mid, name, is_public, is_enabled, is_banned
+            )
+            return (await session.exec(query)).one()
+
+    @staticmethod
+    async def list_all(
+        skip: int = 0,
+        limit: int = 100,
+        sort_by: str = "updated_at",
+        sort_order: str = "desc",
+        mid: int | None = None,
+        name: str | None = None,
+        is_public: bool | None = None,
+        is_enabled: bool | None = None,
+        is_banned: bool | None = None,
+    ) -> List[CompositeActionModel]:
+        """列出全部用户的动作（管理端全量视图，跨作者、支持筛选与排序）"""
+        from sqlmodel import col
+
+        async with DatabaseSessionManager.async_session() as session:
+            query = select(CompositeActionModel)
+            query = ActionCrudService._apply_admin_filters(
+                query, mid, name, is_public, is_enabled, is_banned
+            )
+
+            sort_field = getattr(
+                CompositeActionModel, sort_by, CompositeActionModel.updated_at
+            )
+            if sort_order == "asc":
+                query = query.order_by(col(sort_field).asc())
+            else:
+                query = query.order_by(col(sort_field).desc())
+
+            query = query.offset(skip).limit(limit)
             result = await session.exec(query)
             return list(result.all())
 

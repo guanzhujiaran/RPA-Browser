@@ -206,3 +206,19 @@ class AdminWorkflowRouterPath(StrEnumAutoDoc):
     workflow_delete = "/workflow/delete"
     workflow_set_enabled = "/workflow/set-enabled"
     workflow_runs = "/workflow/runs"
+    # 内容治理：下架封禁 / 解除封禁（见 docs/rpa-内容下架封禁计划书.md）
+    workflow_ban = "/workflow/ban"
+    workflow_unban = "/workflow/unban"
+
+
+class AdminActionRouterPath(StrEnumAutoDoc):
+    """动作管理端路由路径 - prefix: /api/admin/rpa（仅 root）
+
+    root 对全部用户的动作拥有监督与治理权限（跨作者查看、下架封禁 / 解封），
+    与用户侧 /browser/control/custom-actions/*（按 mid 归属隔离）完全分离。
+    """
+
+    action_list = "/action/list"
+    action_get = "/action/get"
+    action_ban = "/action/ban"
+    action_unban = "/action/unban"

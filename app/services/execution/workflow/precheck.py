@@ -45,6 +45,13 @@ async def _load_normalized_steps(workflow: UserWorkflow) -> tuple[list[Any], Any
     action_model = await action_crud_svr.get_by_action_id(workflow.custom_action_id)
     if not action_model:
         raise WorkflowRunnerError(f"关联的动作不存在: {workflow.custom_action_id}")
+    # 治理状态优先于作者启停：被封禁的动作不允许被任何工作流执行
+    # （见 docs/rpa-内容下架封禁计划书.md）
+    if getattr(action_model, "is_banned", False):
+        reason = getattr(action_model, "ban_reason", "") or "未提供原因"
+        raise WorkflowRunnerError(
+            f"关联的动作已被下架封禁: {workflow.custom_action_id}（原因：{reason}）"
+        )
     if not getattr(action_model, "is_enabled", True):
         raise WorkflowRunnerError(f"关联的动作已被禁用: {workflow.custom_action_id}")
 

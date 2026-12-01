@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from bili_common.core.time_utils import OptionalUnixTime
 from bili_common.models import StrEnumAutoDoc
 from app.models.database.workflow.models import BuiltinActionType
 from app.models.execution.action_params import VariableSpec
@@ -258,6 +259,13 @@ class CompositeActionDetailResponse(UpstreamSyncFields):
     is_verified: bool = False
     forks_count: int = 0
     forked_from_id: int | None = None
+    # === 内容治理（管理端下架封禁，见 docs/rpa-内容下架封禁计划书.md） ===
+    is_banned: bool = Field(
+        default=False, description="是否已被管理端下架封禁（作者不可自行恢复）"
+    )
+    ban_reason: str = Field(default="", description="封禁原因")
+    banned_at: OptionalUnixTime = Field(default=None, description="封禁时间")
+    banned_by: str | None = Field(default=None, description="执行封禁的管理员 mid")
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -286,6 +294,13 @@ class CompositeActionListItemResponse(UpstreamSyncFields):
     is_verified: bool = False
     forks_count: int = 0
     forked_from_id: int | None = None
+    # === 内容治理（管理端下架封禁） ===
+    is_banned: bool = Field(
+        default=False, description="是否已被管理端下架封禁（作者不可自行恢复）"
+    )
+    ban_reason: str = Field(default="", description="封禁原因")
+    banned_at: OptionalUnixTime = Field(default=None, description="封禁时间")
+    banned_by: str | None = Field(default=None, description="执行封禁的管理员 mid")
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

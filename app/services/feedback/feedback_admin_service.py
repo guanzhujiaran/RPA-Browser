@@ -23,6 +23,7 @@ from app.models.feedback.feedback_requests import (
     FeedbackStatus,
 )
 from app.models.feedback.feedback_responses import FeedbackAdminItem
+from app.services.audit_notify import AuditNoticeOutcome, notify_audit_result
 
 
 class FeedbackAdminService:
@@ -118,11 +119,16 @@ class FeedbackAdminService:
         request: FeedbackAdminUpdateRequest,
         admin_mid: int,
     ) -> RpaErrorReport | None:
-        """更新一条反馈，未显式传入的字段保持不变。"""
+        """更新一条反馈，未显式传入的字段保持不变。
+
+        状态由 `pending` 变为 `resolved` / `ignored`（或其他处理态之间的切换）时，
+        给提交者发站内通知（2.71.0，弱依赖）。
+        """
         row = await self.get_by_report_id(session, request.report_id)
         if row is None:
             return None
 
+        prev_status = row.status
         fields_set = request.model_fields_set
         if request.category is not None:
             row.category = request.category.value
@@ -152,6 +158,27 @@ class FeedbackAdminService:
         session.add(row)
         await session.commit()
         await session.refresh(row)
+
+        # 弱依赖：处理状态变更通知提交者（游客反馈无 mid，跳过）
+        if row.mid and row.status != prev_status and row.status != FeedbackStatus.pending.value:
+            status_label = (
+                "已处理"
+                if row.status == FeedbackStatus.resolved.value
+                else "已忽略"
+                if row.status == FeedbackStatus.ignored.value
+                else row.status
+            )
+            detail_lines = [f"反馈标题：{row.title}", f"处理状态：{status_label}"]
+            if row.admin_remark:
+                detail_lines.append(f"处理说明：{row.admin_remark}")
+            await notify_audit_result(
+                mid=row.mid,
+                subject="反馈",
+                outcome=AuditNoticeOutcome.HANDLED,
+                detail="\n".join(detail_lines),
+                resource_id=row.report_id,
+                jump_url="/app/rpa-browser/feedback",
+            )
         return row
 
     async def delete_many(self, session: AsyncSession, report_ids: list[str]) -> int:

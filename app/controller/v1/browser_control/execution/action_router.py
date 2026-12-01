@@ -211,6 +211,10 @@ async def create_custom_action(
             is_verified=model.is_verified,
             forks_count=model.forks_count,
             forked_from_id=model.forked_from_id,
+            is_banned=model.is_banned,
+            ban_reason=model.ban_reason,
+            banned_at=model.banned_at,
+            banned_by=model.banned_by,
             **_upstream_sync_kwargs(model),
             created_at=model.created_at,
             updated_at=model.updated_at,
@@ -362,6 +366,10 @@ async def list_custom_actions(
             is_verified=model.is_verified,
             forks_count=model.forks_count,
             forked_from_id=model.forked_from_id,
+            is_banned=model.is_banned,
+            ban_reason=model.ban_reason,
+            banned_at=model.banned_at,
+            banned_by=model.banned_by,
             **_upstream_sync_kwargs(model, sync_flags.get(model.id)),
             created_at=model.created_at,
             updated_at=model.updated_at,
@@ -470,6 +478,10 @@ async def get_custom_action(
             is_verified=model.is_verified,
             forks_count=model.forks_count,
             forked_from_id=model.forked_from_id,
+            is_banned=model.is_banned,
+            ban_reason=model.ban_reason,
+            banned_at=model.banned_at,
+            banned_by=model.banned_by,
             **_upstream_sync_kwargs(model, sync_flags.get(model.id)),
             created_at=model.created_at,
             updated_at=model.updated_at,
@@ -487,6 +499,14 @@ async def update_custom_action(
     existing = await action_crud_svr.get_by_action_id(request.action_id)
     if not existing or existing.mid != str(auth.mid):
         return error_response(ResponseCode.ACTION_NOT_FOUND, "操作不存在或无权限")
+
+    # 被管理端下架封禁的动作：作者不可编辑，也不能借「更新」把启用/公开打开
+    # （解封只能走管理端，见 docs/rpa-内容下架封禁计划书.md）
+    if existing.is_banned:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            f"该操作已被下架封禁（原因：{existing.ban_reason or '未提供'}），无法修改",
+        )
 
     # 将 InputVarDefinition 对象转换为字典以便正确序列化
     input_vars_dicts = None
@@ -583,6 +603,10 @@ async def update_custom_action(
             is_verified=model.is_verified,
             forks_count=model.forks_count,
             forked_from_id=model.forked_from_id,
+            is_banned=model.is_banned,
+            ban_reason=model.ban_reason,
+            banned_at=model.banned_at,
+            banned_by=model.banned_by,
             **_upstream_sync_kwargs(model, sync_flags.get(model.id)),
             created_at=model.created_at,
             updated_at=model.updated_at,
@@ -677,6 +701,13 @@ async def fork_custom_action(
     # 检查是否为公开操作，或者是自己的操作也允许 fork
     if not original.is_public and original.mid != str(auth.mid):
         return error_response(403, "只能 Fork 公开的操作或自己的操作")
+
+    # 被封禁动作不可 Fork（否则等于把违规内容复制给更多人）
+    if original.is_banned:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            f"该操作已被下架封禁（原因：{original.ban_reason or '未提供'}），无法 Fork",
+        )
 
     try:
         # 执行 Fork（递归深拷贝所有第三方依赖）
@@ -811,6 +842,10 @@ async def get_action_forks(
             is_verified=f.is_verified,
             forks_count=f.forks_count,
             forked_from_id=f.forked_from_id,
+            is_banned=f.is_banned,
+            ban_reason=f.ban_reason,
+            banned_at=f.banned_at,
+            banned_by=f.banned_by,
             **_upstream_sync_kwargs(f, sync_flags.get(f.id)),
             created_at=f.created_at,
             updated_at=f.updated_at,

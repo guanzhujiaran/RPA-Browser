@@ -16,6 +16,7 @@ from loguru import logger
 from sqlmodel import select
 
 from app.models.database.admin.models import BanStatus, BanType, UserBan
+from app.services.audit_notify import AuditNoticeOutcome, notify_audit_result
 from app.utils.depends.session_manager import DatabaseSessionManager
 
 # mid -> (缓存写入时刻, 是否处于封禁中)
@@ -147,6 +148,20 @@ async def ban_user(
     logger.info(
         f"🚫 用户封禁: mid={mid} type={ban_type} expired_at={real_expired_at} by={operator_mid}"
     )
+    # 弱依赖：封禁状态变更通知被处理用户（账号级，标题含时间以便多次处置都能送达）
+    detail_lines = [
+        f"处理结果：{'永久封禁' if ban_type == BanType.PERMANENT.value else '临时封禁'}",
+    ]
+    if real_expired_at is not None:
+        detail_lines.append(f"解封时间：{real_expired_at:%Y-%m-%d %H:%M:%S}")
+    if reason:
+        detail_lines.append(f"原因：{reason}")
+    await notify_audit_result(
+        mid=mid,
+        subject="账号",
+        outcome=AuditNoticeOutcome.BANNED,
+        detail="\n".join(detail_lines),
+    )
     return ban
 
 
@@ -170,6 +185,13 @@ async def lift_ban(mid: int, operator_mid: int, reason: str = "") -> UserBan | N
 
     invalidate_ban_cache(mid)
     logger.info(f"✅ 用户解封: mid={mid} by={operator_mid}")
+    # 弱依赖：解封通知（账号级）
+    await notify_audit_result(
+        mid=mid,
+        subject="账号",
+        outcome=AuditNoticeOutcome.LIFTED,
+        detail=f"说明：{reason}" if reason else "",
+    )
     return ban
 
 

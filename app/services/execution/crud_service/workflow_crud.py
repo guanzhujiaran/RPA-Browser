@@ -154,11 +154,18 @@ class WorkflowCrudService:
         - mid 为 None（未登录的游客）：只允许看到公开内容，private 恒为空；
           community / public / all 一律收敛为 is_public，verified 额外要求已认证；
         - mid 有值：按原有分支过滤（community 为全部公开内容，含作者本人）。
+
+        被管理端下架封禁的工作流（``is_banned``）一律从**公开视图**排除
+        （public / community / verified 与游客视角）；作者自己的 private 视图保留，
+        让作者能看到「已被下架 + 原因」。见 docs/rpa-内容下架封禁计划书.md。
         """
+        visible = (UserWorkflow.is_public == true()) & (
+            UserWorkflow.is_banned == false()
+        )
         if mid is None:
             if filter_type == "private":
                 return query.where(false())
-            query = query.where(UserWorkflow.is_public == true())
+            query = query.where(visible)
             if filter_type == "verified":
                 query = query.where(UserWorkflow.is_verified == true())
             return query
@@ -168,15 +175,16 @@ class WorkflowCrudService:
                 (UserWorkflow.mid == str(mid)) & (UserWorkflow.is_public == false())
             )
         if filter_type == "public":
-            return query.where(UserWorkflow.is_public == true())
+            return query.where(visible)
         if filter_type == "community":
-            # 社区广场不排除作者本人：已公开即可见（含自己公开的工作流）
-            return query.where(UserWorkflow.is_public == true())
+            # 社区广场不排除作者本人：已公开且未被封禁即可见（含自己公开的工作流）
+            return query.where(visible)
         if filter_type == "verified":
-            return query.where(UserWorkflow.is_verified == true())
-        return query.where(
-            (UserWorkflow.mid == str(mid)) | (UserWorkflow.is_public == true())
-        )
+            return query.where(
+                (UserWorkflow.is_verified == true())
+                & (UserWorkflow.is_banned == false())
+            )
+        return query.where((UserWorkflow.mid == str(mid)) | visible)
 
     @staticmethod
     async def count_by_user(
@@ -590,6 +598,7 @@ class WorkflowCrudService:
         name: str | None = None,
         is_public: bool | None = None,
         is_enabled: bool | None = None,
+        is_banned: bool | None = None,
     ):
         """按管理端筛选条件收敛查询（不带任何默认 mid 归属限制）"""
         from sqlmodel import col
@@ -602,6 +611,8 @@ class WorkflowCrudService:
             query = query.where(UserWorkflow.is_public == is_public)
         if is_enabled is not None:
             query = query.where(UserWorkflow.is_enabled == is_enabled)
+        if is_banned is not None:
+            query = query.where(UserWorkflow.is_banned == is_banned)
         return query
 
     @staticmethod
@@ -610,6 +621,7 @@ class WorkflowCrudService:
         name: str | None = None,
         is_public: bool | None = None,
         is_enabled: bool | None = None,
+        is_banned: bool | None = None,
     ) -> int:
         """统计全部用户的工作流数量（管理端全量视图）"""
         from sqlmodel import func
@@ -617,7 +629,7 @@ class WorkflowCrudService:
         async with DatabaseSessionManager.async_session() as session:
             query = select(func.count(UserWorkflow.id))
             query = WorkflowCrudService._apply_admin_filters(
-                query, mid, name, is_public, is_enabled
+                query, mid, name, is_public, is_enabled, is_banned
             )
             return (await session.exec(query)).one()
 
@@ -631,6 +643,7 @@ class WorkflowCrudService:
         name: str | None = None,
         is_public: bool | None = None,
         is_enabled: bool | None = None,
+        is_banned: bool | None = None,
     ) -> List[UserWorkflow]:
         """列出全部用户的工作流（管理端全量视图，跨作者、支持筛选与排序）"""
         from sqlmodel import col
@@ -638,7 +651,7 @@ class WorkflowCrudService:
         async with DatabaseSessionManager.async_session() as session:
             query = select(UserWorkflow)
             query = WorkflowCrudService._apply_admin_filters(
-                query, mid, name, is_public, is_enabled
+                query, mid, name, is_public, is_enabled, is_banned
             )
 
             sort_field = getattr(UserWorkflow, sort_by, UserWorkflow.updated_at)
@@ -653,11 +666,15 @@ class WorkflowCrudService:
 
     @staticmethod
     async def list_scheduling() -> List[UserWorkflow]:
-        """列出所有需要注册定时任务的工作流（启用 + cron 触发 + 已指定浏览器）"""
+        """列出所有需要注册定时任务的工作流（启用 + cron 触发 + 已指定浏览器）
+
+        被管理端下架封禁的工作流不参与调度（见 docs/rpa-内容下架封禁计划书.md）。
+        """
         async with DatabaseSessionManager.async_session() as session:
             result = await session.exec(
                 select(UserWorkflow).where(
                     (UserWorkflow.is_enabled == true())
+                    & (UserWorkflow.is_banned == false())
                     & (UserWorkflow.trigger_type == "cron")
                     & (UserWorkflow.browser_id.is_not(None))
                 )

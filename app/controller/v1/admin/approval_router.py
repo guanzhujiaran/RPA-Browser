@@ -35,6 +35,7 @@ from app.models.database.workflow.models import (
 from app.utils.depends.admin_depends import require_admin, get_admin_status
 from app.utils.depends.session_manager import DatabaseSessionManager
 from app.services.admin_audit import log_admin_action
+from app.services.audit_notify import AuditNoticeOutcome, notify_audit_result
 from app.services.approval_service import (
     can_transition,
     get_owned_resource,
@@ -248,6 +249,8 @@ async def review_approval(
                 msg += "，资源已下架"
             elif synced and old_status == "rejected" and request.status == "approved":
                 msg += "，资源已恢复公开"
+            # 弱依赖：审批状态变更通知提交人（RPC 审核路径的通知由 be-message 发，此处不重复）
+            await _notify_submitter(approval, request.status)
             return success_response(data=_to_approval_item(approval), msg=msg)
     except Exception as e:
         logger.error(f"❌ 审核审批失败: {e}")
@@ -376,4 +379,34 @@ def _to_approval_item(a: ApprovalRequest) -> ApprovalItemResp:
         review_note=a.review_note,
         created_at=a.created_at,
         reviewed_at=a.reviewed_at,
+    )
+
+
+async def _notify_submitter(approval: ApprovalRequest, status: str) -> None:
+    """弱依赖：审批结果站内通知提交人（2.71.0）。
+
+    只覆盖 RPA 管理端 HTTP 审核路径；be-message 走 `review_resource` RPC 的审核，
+    其通知已在 be-message 侧 `_notify_audit_result` 发出，避免双发。
+    """
+    subject = {
+        "action": "动作",
+        "workflow": "工作流",
+        "plugin": "插件",
+    }.get(approval.resource_type, "资源")
+    detail_lines = [
+        f"申请：{subject} #{approval.resource_id} · 操作 {approval.action}",
+    ]
+    if approval.review_note:
+        detail_lines.append(f"审批意见：{approval.review_note}")
+    await notify_audit_result(
+        mid=approval.submitter_mid,
+        subject=f"{subject}审批",
+        outcome=(
+            AuditNoticeOutcome.APPROVED
+            if status == "approved"
+            else AuditNoticeOutcome.REJECTED
+        ),
+        detail="\n".join(detail_lines),
+        resource_id=approval.id,
+        jump_url="/app/rpa-browser/approval-center",
     )

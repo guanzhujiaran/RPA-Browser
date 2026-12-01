@@ -87,7 +87,12 @@ def compute_next_run(
 
 
 def is_schedulable(workflow: UserWorkflow) -> bool:
-    """是否应注册定时任务：启用 + cron 触发 + cron 可解析 + 已指定浏览器"""
+    """是否应注册定时任务：启用 + cron 触发 + cron 可解析 + 已指定浏览器
+
+    被管理端下架封禁的工作流恒为不可调度（见 docs/rpa-内容下架封禁计划书.md）。
+    """
+    if workflow.is_banned:
+        return False
     if not workflow.is_enabled:
         return False
     if workflow.trigger_type != "cron":

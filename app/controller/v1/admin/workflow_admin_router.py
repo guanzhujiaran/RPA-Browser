@@ -26,6 +26,12 @@ from bili_common.models.response_code import ResponseCode
 
 from app.models.base.base_sqlmodel import BasePaginationResp
 from app.models.router.router_prefix import AdminWorkflowRouterPath
+from app.models.system.content_ban import (
+    ContentBanResultResponse,
+    ContentBanTargetType,
+    WorkflowBanRequest,
+    WorkflowUnbanRequest,
+)
 from app.models.workflow.models import (
     WorkflowAdminListRequest,
     WorkflowAdminListItemResponse,
@@ -36,6 +42,7 @@ from app.models.workflow.models import (
     WorkflowUpdateRequest,
 )
 from app.services.admin_audit import log_admin_action
+from app.services.content_ban import ContentBanOutcome, content_ban_svc
 from app.services.execution.crud_service import (
     workflow_crud_svr,
     workflow_run_crud_svr,
@@ -100,6 +107,10 @@ def _to_detail(model) -> WorkflowDetailResponse:
         notify_on_end=model.notify_on_end,
         log_enabled=model.log_enabled,
         log_debug=model.log_debug,
+        is_banned=model.is_banned,
+        ban_reason=model.ban_reason,
+        banned_at=model.banned_at,
+        banned_by=model.banned_by,
         created_at=model.created_at,
         updated_at=model.updated_at,
     )
@@ -134,6 +145,10 @@ def _to_list_item(model) -> WorkflowAdminListItemResponse:
         notify_on_end=model.notify_on_end,
         log_enabled=model.log_enabled,
         log_debug=model.log_debug,
+        is_banned=model.is_banned,
+        ban_reason=model.ban_reason,
+        banned_at=model.banned_at,
+        banned_by=model.banned_by,
         created_at=model.created_at,
         updated_at=model.updated_at,
         mid=model.mid,
@@ -158,6 +173,7 @@ async def list_workflows_admin(
         name=request.name,
         is_public=request.is_public,
         is_enabled=request.is_enabled,
+        is_banned=request.is_banned,
     )
     models = await workflow_crud_svr.list_all(
         skip=skip,
@@ -168,6 +184,7 @@ async def list_workflows_admin(
         name=request.name,
         is_public=request.is_public,
         is_enabled=request.is_enabled,
+        is_banned=request.is_banned,
     )
     return success_response(
         BasePaginationResp[WorkflowAdminListItemResponse](
@@ -218,6 +235,18 @@ async def update_workflow_admin(
     existing = await workflow_crud_svr.get_by_id(request.id)
     if not existing:
         return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在")
+
+    # 治理状态优先：被封禁的工作流不允许通过「更新」绕过（解封走 /workflow/unban）
+    final_enabled = (
+        request.is_enabled
+        if request.is_enabled is not None
+        else existing.is_enabled
+    )
+    if existing.is_banned and final_enabled:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            "该工作流已被下架封禁，请先解除封禁",
+        )
 
     # 触发配置校验：按「合并后」的最终值校验（未传的字段沿用原值）
     final_trigger_type = (
@@ -285,6 +314,13 @@ async def set_workflow_enabled_admin(
     model = await workflow_crud_svr.get_by_id(request.id)
     if not model:
         return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在")
+
+    # 封禁是治理状态，不能被「启用」绕过：需先解封
+    if model.is_banned and request.is_enabled:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            "该工作流已被下架封禁，请先解除封禁",
+        )
 
     updated = await workflow_crud_svr.update(
         id=request.id, is_enabled=request.is_enabled
@@ -378,6 +414,89 @@ async def list_workflow_runs_admin(
             total=total,
             items=items,
         )
+    )
+
+
+def _to_ban_result(
+    outcome: ContentBanOutcome, target_id: int
+) -> ContentBanResultResponse:
+    """封禁服务结果 → 统一响应（动作 / 工作流共用结构）"""
+    return ContentBanResultResponse(
+        target_type=ContentBanTargetType.WORKFLOW,
+        target_id=target_id,
+        mid=outcome.mid,
+        name=outcome.name,
+        is_banned=outcome.is_banned,
+        is_enabled=outcome.is_enabled,
+        is_public=outcome.is_public,
+        ban_reason=outcome.ban_reason,
+        banned_at=outcome.banned_at,
+        banned_by=outcome.banned_by,
+        notified=outcome.notified,
+    )
+
+
+@router.post(
+    AdminWorkflowRouterPath.workflow_ban,
+    response_model=StandardResponse[ContentBanResultResponse],
+    summary="下架封禁工作流（管理端）",
+)
+async def ban_workflow_admin(
+    request: WorkflowBanRequest,
+    auth: AuthInfo = Depends(require_root),
+) -> StandardResponse[ContentBanResultResponse]:
+    """下架并封禁任意工作流（仅 root）：摘除定时任务 + 停用 + 通知作者"""
+    outcome = await content_ban_svc.ban_workflow(
+        workflow_id=request.workflow_id,
+        operator_mid=auth.mid,
+        reason=request.reason.strip(),
+        notify=request.notify,
+    )
+    if outcome is None:
+        return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在")
+
+    await log_admin_action(
+        auth.mid,
+        "workflow:ban",
+        "workflow",
+        request.workflow_id,
+        f"owner={outcome.mid}, name={outcome.name}, reason={request.reason}, "
+        f"notified={outcome.notified}",
+    )
+    return success_response(
+        _to_ban_result(outcome, request.workflow_id), msg="工作流已下架封禁"
+    )
+
+
+@router.post(
+    AdminWorkflowRouterPath.workflow_unban,
+    response_model=StandardResponse[ContentBanResultResponse],
+    summary="解除工作流封禁（管理端）",
+)
+async def unban_workflow_admin(
+    request: WorkflowUnbanRequest,
+    auth: AuthInfo = Depends(require_root),
+) -> StandardResponse[ContentBanResultResponse]:
+    """解除任意工作流的封禁（仅 root）：恢复启用 + 按 cron 重新注册 + 通知作者"""
+    outcome = await content_ban_svc.unban_workflow(
+        workflow_id=request.workflow_id,
+        operator_mid=auth.mid,
+        reason=request.reason.strip(),
+        notify=request.notify,
+    )
+    if outcome is None:
+        return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在")
+
+    await log_admin_action(
+        auth.mid,
+        "workflow:unban",
+        "workflow",
+        request.workflow_id,
+        f"owner={outcome.mid}, name={outcome.name}, reason={request.reason}, "
+        f"notified={outcome.notified}",
+    )
+    return success_response(
+        _to_ban_result(outcome, request.workflow_id), msg="工作流已解除封禁"
     )
 
 

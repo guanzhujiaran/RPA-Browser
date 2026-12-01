@@ -1,5 +1,8 @@
 """Admin controller package"""
 
+from app.controller.v1.admin.action_admin_router import (
+    router as action_admin_sub_router,
+)
 from app.controller.v1.admin.admin_router import router as admin_sub_router
 from app.controller.v1.admin.approval_router import router as approval_sub_router
 from app.controller.v1.admin.tag_router import router as tag_sub_router
@@ -35,6 +38,7 @@ router.include_router(browser_monitor_sub_router)
 router.include_router(permission_sub_router)
 router.include_router(membership_admin_sub_router)
 router.include_router(workflow_admin_sub_router)
+router.include_router(action_admin_sub_router)
 router.include_router(feedback_admin_sub_router)
 
 __all__ = ["router"]

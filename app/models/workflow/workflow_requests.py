@@ -249,6 +249,9 @@ class WorkflowAdminListRequest(BasePaginationReq):
     mid: int | None = Field(default=None, description="按作者 mid 过滤")
     is_public: bool | None = Field(default=None, description="按公开状态过滤")
     is_enabled: bool | None = Field(default=None, description="按启用状态过滤")
+    is_banned: bool | None = Field(
+        default=None, description="按封禁状态过滤（内容治理）"
+    )
     sort_by: SortBy = Field(default=SortBy.UPDATED_AT, description="排序字段")
     sort_order: SortOrder = Field(default=SortOrder.DESC, description="排序方向")
 

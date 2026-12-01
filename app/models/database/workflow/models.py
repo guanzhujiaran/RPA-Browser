@@ -89,6 +89,23 @@ class CommunityResourceBase(SQLModel):
     local_steps_modified: bool = Field(
         default=False, description="同步后用户是否修改过 steps（True 时自动同步跳过）"
     )
+    # === 内容治理（管理端下架封禁） ===
+    # 与作者自行「停用」（is_enabled）语义分离：封禁只能由管理端解封，
+    # 用户侧的启停 / 编辑 / 公开 / Fork / 运行入口一律拒绝被封禁资源。
+    is_banned: bool = Field(
+        default=False,
+        index=True,
+        description="是否已被管理端下架封禁（作者不可自行恢复，只能由管理端解封）",
+    )
+    ban_reason: str = Field(
+        default="", max_length=500, description="封禁原因（下架通知与用户侧展示）"
+    )
+    banned_at: NaiveDatetime | None = Field(default=None, description="封禁时间")
+    banned_by: str | None = Field(
+        default=None,
+        max_length=255,
+        description="执行封禁的管理员 mid（root 为字符串形式）",
+    )
     created_at: NaiveDatetime = Field(default_factory=datetime.now)
     updated_at: NaiveDatetime = Field(default_factory=datetime.now)
 
