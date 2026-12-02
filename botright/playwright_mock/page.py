@@ -30,6 +30,7 @@ from playwright.async_api import Request as PlaywrightRequest
 from playwright.async_api import Route as PlaywrightRoute
 from playwright.async_api import Worker as PlaywrightWorker
 from botright.modules import Faker, hcaptcha  # , geetest
+from loguru import logger
 
 # fmt: on
 
@@ -75,6 +76,10 @@ async def new_page(browser: BrowserContext, faker: Faker) -> Page:
     _page = await browser._origin_new_page()
     page = Page(_page, browser, faker)
     await page._mock_page()
+    # 登记进上下文的包装缓存：否则 ``pages`` 会为同一个底层页面再包一份新对象
+    remember = getattr(browser, "_remember_page", None)
+    if remember is not None:
+        remember(page)
 
     return page
 
@@ -102,7 +107,10 @@ class Page(PlaywrightPage):
         else:
             self._keyboard = Keyboard(page.keyboard, self)
         self.cdp: Optional[PlaywrightCDPSession] = None
-        self.hcaptcha_solver = hcaptcha.hCaptcha(browser, self)
+        # hCaptcha 解算器按需创建（见 hcaptcha_solver 属性）：它的 AgentV 会在构造时
+        # 向本页注册 ``response`` 监听，提前建等于给每个页面挂一个常驻回调，
+        # 页面关闭后还会把 AgentV / RoboticArm / 本页对象一起拽住不释放。
+        self._hcaptcha_solver: Optional[hcaptcha.hCaptcha] = None
 
         # Aliases
         self._origin_close = page.close
@@ -147,6 +155,13 @@ class Page(PlaywrightPage):
     @property
     def context(self):
         return self.browser
+
+    @property
+    def hcaptcha_solver(self) -> hcaptcha.hCaptcha:
+        """hCaptcha 解算器（首次真正需要解验证码时才创建）。"""
+        if self._hcaptcha_solver is None:
+            self._hcaptcha_solver = hcaptcha.hCaptcha(self.browser, self)
+        return self._hcaptcha_solver
 
     @property
     def mouse(self):
@@ -296,10 +311,31 @@ class Page(PlaywrightPage):
     async def close(
         self, run_before_unload: Optional[bool] = None, reason: Optional[str] = None
     ):
-        await self._origin_close(run_before_unload=run_before_unload, reason=reason)
+        try:
+            await self._origin_close(run_before_unload=run_before_unload, reason=reason)
+        finally:
+            # 页面已经关闭，下面的引用链必须主动断开，否则每个关闭过的页面都会常驻：
+            # Page 包装 → PageImpl → context，外加 hCaptcha AgentV 注册的 response 回调
+            # 与 context 里按 id 缓存的包装对象（_page_wrapper_cache）。
+            self._release_page_refs()
 
-        if self in self.browser.pages:
-            self.browser.pages.remove(self)
+    def _release_page_refs(self) -> None:
+        """断开页面销毁后不再需要的引用（幂等）。"""
+        solver = self._hcaptcha_solver
+        if solver is not None:
+            try:
+                solver.close()
+            except Exception as exc:  # noqa: BLE001 - 清理失败不能影响关闭语义
+                logger.debug(f"[Page] 注销 hCaptcha 监听失败（忽略）: {exc}")
+            self._hcaptcha_solver = None
+        # CDP 会话随页面关闭失效，引用留着只会把连接对象一起拖住
+        self.cdp = None
+        forget = getattr(self.browser, "_forget_page", None)
+        if forget is not None:
+            try:
+                forget(self)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[Page] 清理页面包装缓存失败（忽略）: {exc}")
 
     async def opener(self):
         _page = await self._origin_opener()

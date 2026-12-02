@@ -511,8 +511,12 @@ class LiveService:
         - 其它异常：消息含 closed / disconnected 才判死，否则保留会话并告警，
           让真实操作去暴露问题。
         """
+        context = entry.browser_session.browser_context
+        if context is None:
+            # 会话关闭后底层引用已被回收（见 SessionInfo.release_browser_refs）
+            return False
         try:
-            await entry.browser_session.browser_context.cookies()
+            await context.cookies()
             return True
         except TargetClosedError:
             return False

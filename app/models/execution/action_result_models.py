@@ -143,6 +143,10 @@ class ScreenshotResult(SQLModel):
     format: str = Field(default="png", description="截图格式")
     size: int = Field(default=0, description="图片大小(字节)")
     base64: str = Field(default="", description="Base64 编码的图片数据")
+    omitted: bool = Field(
+        default=False,
+        description="base64 是否因超出内联上限而未返回（此时仅有 size）",
+    )
 
 
 class LLMResult(SQLModel):

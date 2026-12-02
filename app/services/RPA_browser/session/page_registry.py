@@ -323,8 +323,16 @@ class PageRegistry:
         return closed
 
     def drop_session(self, key: SessionKey) -> None:
-        """会话销毁时丢弃登记（浏览器已关闭，页面不可再操作）。"""
-        self._sessions.pop(key, None)
+        """会话销毁时丢弃登记（浏览器已关闭，页面不可再操作）。
+
+        必须在会话 close / force_close / 强制清理路径调用：登记项持有 ``Page``
+        包装对象，而包装对象又持有 PageImpl、context 与页面级事件回调；
+        只要有一条登记还在，整棵树就不可回收（每轮任务都留一整套页面在内存里）。
+        """
+        session = self._sessions.pop(key, None)
+        if session is not None:
+            session.entries.clear()
+            logger.info(f"[PageRegistry] 会话销毁，丢弃页面登记: session={key}")
 
     # ── 引用查询 / 回收 / 建页 ───────────────────────────
 

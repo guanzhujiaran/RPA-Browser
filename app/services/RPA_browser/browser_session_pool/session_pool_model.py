@@ -35,6 +35,7 @@ from app.services.RPA_browser.session.page_health import (
     attach_crash_watcher,
     is_usable,
 )
+from app.utils.memory_trim import trim_free_memory
 from loguru import logger
 
 # 🔑 全局锁字典，用于保护浏览器创建过程（key: f"{mid}_{browser_id}"）
@@ -161,8 +162,10 @@ class SessionInfo:
     """
 
     playwright_instance: BaseUndetectedPlaywright
-    browser_context: BrowserContext
-    browser_generator: AsyncGenerator[BrowserContext, Any]
+    #: 关闭后置空（见 ``release_browser_refs``）：会话一旦销毁，这两个引用会把
+    #: 整棵 Playwright 对象树（Context → Page → 页面事件回调）留在进程里。
+    browser_context: BrowserContext | None
+    browser_generator: AsyncGenerator[BrowserContext, Any] | None
     fingerprint_params: BaseFingerprintBrowserInitParams
     _headless: bool
     created_at: datetime = datetime.now()
@@ -197,20 +200,51 @@ class SessionInfo:
         self.browser_generator = init_data.browser_generator
         self.fingerprint_params = init_data.fingerprint_params
 
+    def release_browser_refs(self) -> None:
+        """会话销毁后断开底层引用（幂等，close / force_close 的 finally 调用）。
+
+        三处引用都会拖住整棵树，必须主动摘除：
+
+        1. ``page_registry`` 里按 ``(mid, browser_id)`` 登记的页面别名（旧行为从不删除，
+           每个会话的 ``main`` 页永远存活，连带 context / 页面事件回调一起留在内存）；
+        2. ``browser_generator``：挂起中的异步生成器持有 ``botright`` 与浏览器局部变量；
+        3. ``browser_context``：Playwright 上下文包装对象是 Page 包装对象的根。
+        """
+        # 延迟导入 registry：page_registry 属于 session 子包，而 session/__init__ 会拉起
+        # live_service → playwright_pool → 本模块；写在文件头会在「先导本模块」时撞上
+        # partially-initialized module（与本文件其它 registry 用法保持一致）。
+        from app.services.RPA_browser.session.page_registry import page_registry
+
+        try:
+            page_registry.drop_session(
+                (
+                    int(self.playwright_instance.mid),
+                    int(self.playwright_instance.browser_id),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 清理失败不影响关闭语义
+            self.logger.warning(f"丢弃页面登记失败（忽略）: {exc}")
+        self.browser_generator = None
+        self.browser_context = None
+        # 浏览器生命周期里的临时大对象会把分配器高水位抬高，对象释放后 RSS 不会
+        # 自己降回去；会话销毁时把空闲页还给 OS，让 RSS 尽量回落到基线。
+        trim_free_memory()
+
     @computed_field
     @property
     def is_closed(self) -> bool:
-        """检查会话是否已关闭"""
-        if not self.browser_context:
+        """检查会话是否已关闭（``browser_context`` 被回收为 None 也算关闭）"""
+        context = self.browser_context
+        if context is None:
             return True
 
         # 如果没有页面，认为是关闭状态
-        if not self.browser_context.pages:
+        if not context.pages:
             return True
 
         # 检查第一个页面是否关闭
         try:
-            return self.browser_context.pages[0].is_closed()
+            return context.pages[0].is_closed()
         except (AttributeError, IndexError):
             return True
 
@@ -222,7 +256,9 @@ class SessionInfo:
     @property
     def all_pages(self) -> list[Page]:
         """获取所有页面列表（自动为每个页面设置 page_id）"""
-        return [] if self.is_closed else self.browser_context.pages
+        if self.browser_context is None or self.is_closed:
+            return []
+        return self.browser_context.pages
 
     async def get_all_page_infos(self) -> list[PageInfo]:
         """获取所有页面信息列表（自动为每个页面设置 page_id）"""
@@ -369,14 +405,25 @@ class WebRTCEnabledSession(SessionInfo):
 
             # 关闭浏览器上下文
             closed = True
-            if self.browser_context and not (
-                self.browser_context.pages and self.browser_context.pages[0].is_closed()
-            ):
-                closed = await self._close_step(self.browser_context.close(), "关闭浏览器上下文") and closed
+            try:
+                if self.browser_context and not (
+                    self.browser_context.pages
+                    and self.browser_context.pages[0].is_closed()
+                ):
+                    closed = await self._close_step(
+                        self.browser_context.close(), "关闭浏览器上下文"
+                    ) and closed
 
-            # 关闭浏览器生成器
-            if self.browser_generator:
-                closed = await self._close_step(self.browser_generator.aclose(), "关闭浏览器生成器") and closed
+                # 关闭浏览器生成器（挂起中的生成器不会自己走到 ``await browser.close()``，
+                # 必须显式 aclose 才能释放它持有的 botright / 浏览器局部变量）
+                if self.browser_generator:
+                    closed = await self._close_step(
+                        self.browser_generator.aclose(), "关闭浏览器生成器"
+                    ) and closed
+            finally:
+                # 无论关闭成功与否都要断开引用：失败路径上这些对象同样不可再用，
+                # 留着只会让整棵对象树常驻（由 LiveService 负责 kill 进程）
+                self.release_browser_refs()
 
             return SessionCloseResponse(
                 mid=self.playwright_instance.mid,
@@ -385,6 +432,7 @@ class WebRTCEnabledSession(SessionInfo):
                 feedback="会话已优雅关闭" if closed else "会话关闭步骤超时/失败，已继续回收",
             )
         except Exception as e:
+            self.release_browser_refs()
             self.logger.error(f"关闭会话时出错: {e}")
             return SessionCloseResponse(
                 mid=self.playwright_instance.mid,
@@ -400,13 +448,16 @@ class WebRTCEnabledSession(SessionInfo):
             if self._webrtc_manager:
                 await self._close_step(self._webrtc_manager.close_all_streams(), "强制关闭 WebRTC 流")
 
-            # 强制关闭浏览器上下文
-            if self.browser_context:
-                await self._close_step(self.browser_context.close(), "强制关闭浏览器上下文")
+            try:
+                # 强制关闭浏览器上下文
+                if self.browser_context:
+                    await self._close_step(self.browser_context.close(), "强制关闭浏览器上下文")
 
-            # 关闭浏览器生成器
-            if self.browser_generator:
-                await self._close_step(self.browser_generator.aclose(), "强制关闭浏览器生成器")
+                # 关闭浏览器生成器（同 close：必须 aclose 才能释放生成器持有的引用）
+                if self.browser_generator:
+                    await self._close_step(self.browser_generator.aclose(), "强制关闭浏览器生成器")
+            finally:
+                self.release_browser_refs()
 
             return SessionCloseResponse(
                 mid=self.playwright_instance.mid,
@@ -415,6 +466,7 @@ class WebRTCEnabledSession(SessionInfo):
                 feedback="会话已强制关闭",
             )
         except Exception as e:
+            self.release_browser_refs()
             self.logger.error(f"强制关闭会话时出错: {e}")
             return SessionCloseResponse(
                 mid=self.playwright_instance.mid,
@@ -739,21 +791,24 @@ class BrowserSession:
     async def remove_session(
         self, params: BrowserSessionRemoveParams
     ) -> SessionCloseResponse:
-        """移除指定browser_id的会话"""
-        if params.browser_id in self.sessions:
+        """移除指定browser_id的会话（两条分支都必须从池里摘除）。"""
+        session = self.sessions.get(params.browser_id)
+        if session is None:
+            return SessionCloseResponse(
+                browser_id=params.browser_id,
+                mid=self.mid,
+                is_closed=False,
+                feedback="会话不存在",
+            )
+        # 无论优雅关闭还是强制关闭，会话对象都已不可复用：不删池里的引用就等于
+        # 把浏览器上下文 / 页面 / 生成器整棵对象树永久留在内存里（普通 close 分支
+        # 此前漏删，每次「关闭浏览器」都涨一截）。
+        try:
             if params.force_close:
-                res = await self.sessions[params.browser_id].force_close()
-                del self.sessions[params.browser_id]
-                return res
-            else:
-                res = await self.sessions[params.browser_id].close()
-                return res
-        return SessionCloseResponse(
-            browser_id=params.browser_id,
-            mid=self.mid,
-            is_closed=False,
-            feedback="会话不存在",
-        )
+                return await session.force_close()
+            return await session.close()
+        finally:
+            self.sessions.pop(params.browser_id, None)
 
     async def remove_all_session(
         self, force_close: bool = False
@@ -763,9 +818,9 @@ class BrowserSession:
         for browser_id in list(self.sessions.keys()):
             if force_close:
                 resp = await self.sessions[browser_id].force_close()
-                del self.sessions[browser_id]
             else:
                 resp = await self.sessions[browser_id].close()
+            self.sessions.pop(browser_id, None)
             res.items.append(resp)
         return res
 

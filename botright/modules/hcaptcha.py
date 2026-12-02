@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Optional
 
 from hcaptcha_challenger import AgentConfig
 from hcaptcha_challenger.agent import AgentV
+from loguru import logger
+
 from app.config import settings
 
 if TYPE_CHECKING:
@@ -26,9 +28,35 @@ class hCaptcha:
         self.page = page
 
         self.retry_times = 8
-        self.hcaptcha_agent = AgentV(
-            page=page, agent_config=AgentConfig(GEMINI_API_KEY=settings.GEMINI_API_KEY)
-        )
+        #: AgentV 在 ``__init__`` 里就 ``page.on("response", ...)``，构造即产生
+        #: 「页面 ↔ 回调」强引用，页面关闭后仍会被事件表拽住。这里改成按需创建，
+        #: 由 ``close()`` 注销监听，见 ``_agent()``。
+        self.hcaptcha_agent: AgentV | None = None
+
+    def _agent(self) -> AgentV:
+        """取（必要时创建）AgentV：只有真正要解验证码时才建立监听。"""
+        if self.hcaptcha_agent is None:
+            self.hcaptcha_agent = AgentV(
+                page=self.page,
+                agent_config=AgentConfig(GEMINI_API_KEY=settings.GEMINI_API_KEY),
+            )
+        return self.hcaptcha_agent
+
+    def close(self) -> None:
+        """注销挂在该页面上的监听并断开引用（页面销毁前调用）。
+
+        AgentV 构造时注册的是**页面级** ``response`` 监听，只要底层 Page 对象还在
+        事件表里被引用，整棵 AgentV → RoboticArm → Page 的图就不会释放。
+        页面已经关闭，这些回调不再可能被用到，必须显式摘除。
+        """
+        agent = self.hcaptcha_agent
+        if agent is None:
+            return
+        try:
+            self.page.remove_listener("response", agent._task_handler)
+        except Exception as exc:  # noqa: BLE001 - 页面/连接可能已销毁
+            logger.debug(f"注销 hCaptcha response 监听失败（忽略）: {exc}")
+        self.hcaptcha_agent = None
 
     async def mock_captcha(self, rq_data: str) -> None:
         """
@@ -69,18 +97,19 @@ class hCaptcha:
         # Mocking Captcha Request
         if rq_data:
             await self.mock_captcha(rq_data)
+        agent = self._agent()
         # Clicking Captcha Checkbox
-        await self.hcaptcha_agent.handle_checkbox()
+        await agent.handle_checkbox()
 
         for pth in range(1, self.retry_times):
-            result = await self.hcaptcha_agent.execute()
-            if result == self.hcaptcha_agent.status.CHALLENGE_BACKCALL:
+            result = await agent.execute()
+            if result == agent.status.CHALLENGE_BACKCALL:
                 await self.page.wait_for_timeout(500)
-                fl = self.page.frame_locator(self.hcaptcha_agent.HOOK_CHALLENGE)
+                fl = self.page.frame_locator(agent.HOOK_CHALLENGE)
                 await fl.locator("//div[@class='refresh button']").click()
-            elif result == self.hcaptcha_agent.status.CHALLENGE_SUCCESS:
-                if self.hcaptcha_agent.cr:
-                    captcha_token: str = self.hcaptcha_agent.cr.generated_pass_UUID
+            elif result == agent.status.CHALLENGE_SUCCESS:
+                if agent.cr:
+                    captcha_token: str = agent.cr.generated_pass_UUID
                     return captcha_token
 
         return f"Exceeded maximum retry times of {self.retry_times}"

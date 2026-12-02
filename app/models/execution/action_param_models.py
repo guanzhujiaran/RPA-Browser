@@ -812,6 +812,14 @@ class ScreenshotParams(ElementTargetParams):
         default=False,
         description="是否隐藏默认白色背景并截取透明背景（仅 png 格式支持）",
     )
+    max_inline_bytes: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "base64 内联上限（字符数）。0 表示使用服务端配置；"
+            "超过上限只返回 size，不再把 base64 放进结果（避免大图常驻内存）"
+        ),
+    )
 
     output_variables: ClassVar[list[VariableSpec]] = [
         VariableSpec(name="base64", description="Base64 编码的图片数据"),

@@ -31,6 +31,9 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     xvfb_enabled: bool = True
     xvfb_display: str = ":99"
     xvfb_screen: str = "1920x1080x24"
+    # Xvfb 启动失败（display 被占用 / 拉起异常）时依次尝试的 display 号上限：
+    # :99 失败会退化为 :100、:101 …，总共最多尝试这么多个
+    xvfb_max_attempts: int = 3
     jwt_algorithm: str = "HS256"  # JWT算法
     jwt_expire_minutes: int = 7 * 24 * 60  # JWT过期时间（分钟），默认30分钟
     proxy_server_url: str = "http://127.0.0.1:10809"  # 可以访问外网的代理地址
@@ -500,6 +503,11 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     action_log_default_retention_days: int = (
         7  # 默认日志保留天数（超期由周期清理任务删除），0 表示永久保留
     )
+    # 截图动作把 base64 内联进 ActionResult 的上限（字符数，0 = 不限制）。
+    # 截图的 base64 会随 last_output / 步骤结果活到本次运行结束（调试模式下还会进
+    # 操作日志），全页 PNG 动辄几十 MB，10 个页面同时跑会把进程堆顶起来；
+    # 超过上限时只回 size，不再内联 base64。
+    screenshot_max_inline_bytes: int = 4 * 1024 * 1024
     # 操作日志过期清理任务执行间隔（秒）。日志表按 started_at 保留
     # action_log_default_retention_days 天，防止无限增长占满硬盘
     action_log_cleanup_interval: int = 24 * 60 * 60

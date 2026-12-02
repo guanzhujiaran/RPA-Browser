@@ -239,6 +239,33 @@ class BrowserContext(PlaywrightBrowserContext):
             pages.append(self._wrap_page(_page))
         return pages
 
+    def _remember_page(self, page: Page) -> None:
+        """把新建的包装对象登记进缓存，保证 ``pages`` / ``all_pages`` 取到同一个对象。
+
+        不登记的话，同一个底层页面会同时存在两个包装（新建时一个、``pages`` 再包一个），
+        多出来的那份挂在缓存里直到关闭，属于纯粹的多余开销。
+        """
+        cache = getattr(self, "_page_wrapper_cache", None)
+        if cache is None:
+            cache = {}
+            self._page_wrapper_cache = cache
+        impl = getattr(getattr(page, "_page", None), "_impl_obj", None)
+        cache[id(impl) if impl is not None else id(page)] = page
+
+    def _forget_page(self, page: Page) -> None:
+        """把已关闭页面从包装缓存里摘除（页面 close 时调用）。
+
+        缓存的存在意义只是「同一存活页面始终返回同一包装对象」；页面一旦关闭，
+        再保留包装就等于把 PageImpl / hCaptcha AgentV / 上下文整棵树钉在内存里，
+        每轮任务都涨一截（见 docs/会话内存回收计划书.md）。
+        """
+        cache = getattr(self, "_page_wrapper_cache", None)
+        if not cache:
+            return
+        for key, wrapper in list(cache.items()):
+            if wrapper is page:
+                cache.pop(key, None)
+
     def _wrap_page(self, _page) -> Page:
         """按底层 impl 缓存 Page 包装：同一页面始终返回同一对象。
 
@@ -307,7 +334,7 @@ class BrowserContext(PlaywrightBrowserContext):
         page = await new_page(self, self.faker)
 
         # Close first page it's the first empty about:blank page of the Persistent Context
-        if not self.persistent_page.is_closed():
+        if self.persistent_page is not None and not self.persistent_page.is_closed():
             await self.persistent_page.close()
 
         # 登记进包装缓存，保证后续 pages / all_pages 拿到的是同一对象
@@ -327,6 +354,13 @@ class BrowserContext(PlaywrightBrowserContext):
             return await self._origin_close(reason=reason)
         except TargetClosedError:
             return
+        finally:
+            # 整个上下文已销毁：包装缓存与首页引用一并清掉（页面被整体关闭时
+            # 不会逐个走 Page.close，缓存只能在这里失效）
+            cache = getattr(self, "_page_wrapper_cache", None)
+            if cache:
+                cache.clear()
+            self.persistent_page = None
 
     async def route(
         self,

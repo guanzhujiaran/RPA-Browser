@@ -8,6 +8,7 @@ import base64
 import time
 from loguru import logger
 
+from app.config import settings
 from app.services.execution.actions.base import ActionResult, BaseAction, register_action_class
 from app.models.execution.action_params import ScreenshotParams, ScreenshotResult
 from app.models.execution.enums import LocatorPickEnum
@@ -50,6 +51,27 @@ class ScreenshotAction(BaseAction[ScreenshotParams]):
         if action_name is not None:
             kwargs["_action_name"] = action_name
         return cls(**kwargs)
+
+    @staticmethod
+    def _encode_inline(image_bytes: bytes, limit: int) -> str:
+        """按上限决定是否把截图内联成 base64（超限返回空串，仅回 size）。
+
+        为什么要限制：base64 会随 ``last_output`` / 步骤结果活到本次运行结束，
+        调试模式下还会写进操作日志；全页 PNG 动辄几十 MB，多页面并行时
+        明显顶高进程堆。上限按「编码后长度」判断，超限时直接不编码，
+        避免为了丢弃又先分配一份 base64。
+        """
+        effective_limit = limit or settings.screenshot_max_inline_bytes
+        if effective_limit > 0:
+            encoded_len = 4 * ((len(image_bytes) + 2) // 3)
+            if encoded_len > effective_limit:
+                logger.warning(
+                    f"[ScreenshotAction] 截图 {len(image_bytes)} 字节，"
+                    f"base64 约 {encoded_len} 字符超过内联上限 {effective_limit}，"
+                    f"仅返回 size"
+                )
+                return ""
+        return base64.b64encode(image_bytes).decode()
 
     async def _execute(self) -> ActionResult[ScreenshotResult]:
         start_time = time.time()
@@ -110,14 +132,20 @@ class ScreenshotAction(BaseAction[ScreenshotParams]):
                 logger.info(f"[ScreenshotAction] 页面截图参数: {screenshot_params}")
                 image_bytes = await self.page.screenshot(**screenshot_params)
 
-            image_base64 = base64.b64encode(image_bytes).decode()
+            image_size = len(image_bytes)
+            image_base64 = self._encode_inline(
+                image_bytes, validated_params.max_inline_bytes
+            )
+            # 二进制副本用完即丢：编码后同时留着 bytes 与 base64 等于双份占用
+            del image_bytes
 
             return ActionResult(
                 success=True,
                 data={
                     "format": img_type,
-                    "size": len(image_bytes),
+                    "size": image_size,
                     "base64": image_base64,
+                    "omitted": image_base64 == "" and image_size > 0,
                 },
                 execution_time=time.time() - start_time,
                 action_id=self.metadata.id,

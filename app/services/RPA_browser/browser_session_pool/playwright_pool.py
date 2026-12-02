@@ -121,10 +121,14 @@ class PlaywrightSessionPool:
             browser_session = self._active_sessions.get(mid)
             if browser_session is None:
                 return False
-            removed = browser_session.sessions.pop(browser_id, None) is not None
+            removed_session = browser_session.sessions.pop(browser_id, None)
             if not browser_session.sessions:
                 self._active_sessions.pop(mid, None)
-            return removed
+        if removed_session is not None:
+            # 进程由调用方 kill，但进程内的对象树不会自己消失：
+            # 页面别名登记 / context / 生成器引用必须在这里一并断开。
+            removed_session.release_browser_refs()
+        return removed_session is not None
 
 
 # 全局单例实例

@@ -1,5 +1,6 @@
 import os
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, AsyncGenerator
 from playwright.async_api import BrowserContext
@@ -115,5 +116,15 @@ class BaseUndetectedPlaywright:
         # 使用新的 mock 好的页面，直接调用 new_page 就行了，botright 会自动处理关闭初始页面。
         # 初始页往往就是后续工作流的 main 页，这里同样要挂崩溃监听。
         attach_crash_watcher(await browser.new_page())
-        yield browser
-        await browser.close()
+        try:
+            yield browser
+        finally:
+            # 关闭路径必须是 finally：调用方通常用 ``aclose()`` 收尾（GeneratorExit 在
+            # yield 处抛出），写在 yield 之后的清理**不会**执行，会漏掉：
+            # 1. 浏览器上下文（进而残留全部页面与事件回调）；
+            # 2. botright 实例（其 ``stoppable`` 列表持有上下文；不 close 就不会调用
+            #    ``playwright.stop()``，每次会话创建留下的 driver 进程与连接对象都回收不掉）。
+            with suppress(Exception):
+                await browser.close()
+            with suppress(Exception):
+                await botright_instance.close()
