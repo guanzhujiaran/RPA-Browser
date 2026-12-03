@@ -86,6 +86,17 @@ def compute_next_run(
         return None
 
 
+def has_target_browser(workflow: UserWorkflow) -> bool:
+    """是否配置了执行目标浏览器（多浏览器列表优先，回落到单浏览器）
+
+    导入的分享 JSON / Fork 副本可能只有 ``browser_ids`` 而没有 ``browser_id``，
+    此时同样应该注册定时任务（运行时由 ``launch_workflow_run`` 展开为每个浏览器一次运行）。
+    """
+    if workflow.browser_id:
+        return True
+    return any(browser_id for browser_id in (workflow.browser_ids or []))
+
+
 def is_schedulable(workflow: UserWorkflow) -> bool:
     """是否应注册定时任务：启用 + cron 触发 + cron 可解析 + 已指定浏览器
 
@@ -97,7 +108,7 @@ def is_schedulable(workflow: UserWorkflow) -> bool:
         return False
     if workflow.trigger_type != "cron":
         return False
-    if workflow.browser_id is None:
+    if not has_target_browser(workflow):
         return False
     cron = extract_cron(workflow)
     return bool(cron) and validate_cron(cron or "")
@@ -242,6 +253,7 @@ __all__ = [
     "validate_cron",
     "build_cron_trigger",
     "compute_next_run",
+    "has_target_browser",
     "is_schedulable",
     "remove_workflow_job",
     "sync_workflow_job",

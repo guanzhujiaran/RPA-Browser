@@ -415,7 +415,8 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     )
     browser_launch_queue_tick_interval_ms: int = 1000  # 队列兜底轮询间隔(ms)
     browser_launch_queue_max_wait_time: int = (
-        600  # 排队最大等待时间(秒)，超时抛错；0 表示不限
+        600  # 排队最大等待时间(秒)，超时抛错；0 表示不限。仅手动运行生效，
+        # 定时任务（后台执行）排队等启动名额不限时，见 run_workflow._queue_wait_forever
     )
     # 同步创建请求（内存已放行）等待浏览器真正落地的最长时间（秒）。
     # 超时直接返回明确错误并强制清理半成品，避免请求线程被卡死的启动流程拖住。

@@ -570,8 +570,16 @@ class LiveService:
         is_create_browser: bool = True,
         max_retries: int = 2,  # ✅ 最大重试次数
         is_vip: bool = False,  # VIP 身份：决定进入哪条启动队列
+        queue_wait_forever: bool = False,  # 内存准入排队是否不限时（定时任务）
     ) -> BrowserSessionEntry:
-        """获取插件化浏览器会话（优化锁策略，支持并发创建）"""
+        """获取插件化浏览器会话（优化锁策略，支持并发创建）
+
+        Args:
+            queue_wait_forever: True=内存不足时一直排队等启动名额，不因
+                ``browser_launch_queue_max_wait_time`` 超时抛错。定时任务在后台
+                执行、没有用户在等结果，排队超时只会把运行判失败，故不限时；
+                手动运行（用户在等接口/看着运行）保持超时，超时明确报错。
+        """
         start_time = time.time()
         session_key = LiveService._get_session_key(mid, browser_id)
         current_time = int(time.time())
@@ -587,6 +595,7 @@ class LiveService:
                     current_time,
                     start_time,
                     is_vip,
+                    queue_wait_forever=queue_wait_forever,
                 )
             except BrowserNotStartedException as e:
                 if attempt < max_retries:
@@ -608,6 +617,8 @@ class LiveService:
         current_time: int,
         start_time: float,
         is_vip: bool = False,
+        *,
+        queue_wait_forever: bool = False,
     ) -> BrowserSessionEntry:
         """执行实际的会话获取或创建逻辑，并统一释放内存准入预留
 
@@ -624,6 +635,7 @@ class LiveService:
                 current_time,
                 start_time,
                 is_vip,
+                queue_wait_forever=queue_wait_forever,
             )
         finally:
             await get_launch_queue().launch_settled(mid, browser_id)
@@ -637,6 +649,8 @@ class LiveService:
         current_time: int,
         start_time: float,
         is_vip: bool = False,
+        *,
+        queue_wait_forever: bool = False,
     ) -> BrowserSessionEntry:
         """
         会话获取/创建主体：
@@ -746,8 +760,15 @@ class LiveService:
             )
             launch_queue = get_launch_queue()
             try:
-                # 🔑 内存准入：内存不足时在此排队等待（VIP 队列优先），超时抛错
-                await launch_queue.acquire(mid, browser_id, is_vip=is_vip)
+                # 🔑 内存准入：内存不足时在此排队等待（VIP 队列优先）。
+                # timeout=0 表示不限时（定时任务：一直排队）；None 用配置上限
+                # （手动运行：排队超时抛错，避免请求无限期挂起）。
+                await launch_queue.acquire(
+                    mid,
+                    browser_id,
+                    is_vip=is_vip,
+                    timeout=0 if queue_wait_forever else None,
+                )
                 # 这里用get_session就行了，不存在自动创建
                 browser_session = await pool.get_session(session_params)
                 create_elapsed = time.time() - start_time

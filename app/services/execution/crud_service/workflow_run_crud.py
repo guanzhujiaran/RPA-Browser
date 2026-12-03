@@ -630,6 +630,12 @@ class WorkflowRunCrudService:
         unsettled = [r for r in stale if r.settled_seconds is None]
         for run in unsettled:
             try:
+                # root 与手动运行同口径：免扣费（只记使用统计）。豁免判定必须在事务外，
+                # 它走 RPC 查身份，不能占着 run 行锁等外部服务；手动运行本就不计费，
+                # 不必查身份。
+                exempt = run.trigger_source == WorkflowRunTriggerEnum.SCHEDULE and (
+                    await MembershipService.is_duration_exempt(int(run.mid))
+                )
                 async with DatabaseSessionManager.async_session() as session:
                     current = (
                         await session.exec(
@@ -647,7 +653,7 @@ class WorkflowRunCrudService:
 
                     run_seconds = (now - current.started_at).total_seconds()
 
-                    # 仅定时任务计费：会话已随进程消失，按整分钟兜底补扣。
+                    # 仅定时任务计费：会话已随进程消失，按整分钟兜底补扣（root 免扣）。
                     # 计费是**旁路关注点**（side-car），其失败绝不能劫持生命周期收口：
                     # 否则该记录会永久停留在 RUNNING，每次重启/回收都重试并再次失败，
                     # 且持续拦截该浏览器的新运行（用户痛点根因）。
@@ -658,19 +664,25 @@ class WorkflowRunCrudService:
                             already_charged = await MembershipService._sum_run_charged(
                                 session, current.run_id
                             )
-                            target_total = math.ceil(max(run_seconds, 0) / 60.0) * 60
-                            delta = max(target_total - already_charged, 0)
-                            charged = await MembershipService._charge_run_delta(
-                                mid,
-                                delta,
-                                session,
-                                workflow_id=current.workflow_id,
-                                run_id=current.run_id,
-                                browser_id=(
-                                    int(current.browser_id) if current.browser_id else 0
-                                ),
-                                remark="服务重启中断，启动恢复兜底结算",
-                            )
+                            charged = 0
+                            if not exempt:
+                                target_total = (
+                                    math.ceil(max(run_seconds, 0) / 60.0) * 60
+                                )
+                                delta = max(target_total - already_charged, 0)
+                                charged = await MembershipService._charge_run_delta(
+                                    mid,
+                                    delta,
+                                    session,
+                                    workflow_id=current.workflow_id,
+                                    run_id=current.run_id,
+                                    browser_id=(
+                                        int(current.browser_id)
+                                        if current.browser_id
+                                        else 0
+                                    ),
+                                    remark="服务重启中断，启动恢复兜底结算",
+                                )
                             current.settled_seconds = already_charged + charged
                             await MembershipService.record_usage(
                                 mid,

@@ -5,7 +5,7 @@
 from typing import Any, Dict, List
 from datetime import datetime
 from sqlmodel import select
-from sqlalchemy import true, false, update
+from sqlalchemy import true, false, or_, update
 
 from app.models.database.workflow.models import (
     UserWorkflow,
@@ -669,6 +669,9 @@ class WorkflowCrudService:
         """列出所有需要注册定时任务的工作流（启用 + cron 触发 + 已指定浏览器）
 
         被管理端下架封禁的工作流不参与调度（见 docs/rpa-内容下架封禁计划书.md）。
+
+        浏览器判定放行 ``browser_ids``（多浏览器工作流 / 导入的分享 JSON 可能没有
+        ``browser_id``）；空列表等无效配置由 ``is_schedulable`` 在 Python 层再筛一次。
         """
         async with DatabaseSessionManager.async_session() as session:
             result = await session.exec(
@@ -676,7 +679,10 @@ class WorkflowCrudService:
                     (UserWorkflow.is_enabled == true())
                     & (UserWorkflow.is_banned == false())
                     & (UserWorkflow.trigger_type == "cron")
-                    & (UserWorkflow.browser_id.is_not(None))
+                    & or_(
+                        UserWorkflow.browser_id.is_not(None),
+                        UserWorkflow.browser_ids.is_not(None),
+                    )
                 )
             )
             return result.all()

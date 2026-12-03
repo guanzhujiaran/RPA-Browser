@@ -87,9 +87,9 @@ class BaseUndetectedPlaywright:
             real_version=fingerprint_params.fingerprint_real_version,
             ua=fingerprint_params.patchright_browser_ua,
         )
-        # 生产容器没有 FUSE，AppImage 无法挂载：首次真正使用时一次性解包，
-        # 之后同一版本的所有实例共用一份可执行文件（文件页/page cache 真正共享）。
-        # 宿主机（FUSE 可用）保持直接执行 AppImage 的原有行为，不额外占磁盘。
+        # 能 FUSE 挂载的环境（宿主机 / 给了 /dev/fuse + SYS_ADMIN 的容器）直接跑
+        # AppImage 本体；完全没有 FUSE 时才一次性解包出 chromium 复用（见
+        # scripts/initd/install_ungoogled_chromium.ensure_appimage_extracted）。
         executable_path = await ensure_appimage_extracted(browser_exec_info)
         botright_instance: Botright = await Botright(
             headless=self.headless,

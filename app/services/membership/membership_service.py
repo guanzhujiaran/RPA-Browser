@@ -67,6 +67,7 @@ from app.models.database.membership.models import (
 from app.services.membership.sign_reward_config_service import (
     SignRewardConfigService,
 )
+from app.services.root_user_service import RootUserService
 
 # ============ 签到奖励参数（计划书 §13：全部外置到 app/data/sign_in_rewards.json） ============
 
@@ -365,8 +366,24 @@ class MembershipService:
         )
 
     @staticmethod
+    async def is_duration_exempt(mid: int) -> bool:
+        """该用户是否免除「时长校验 / 计费 / 余额熔断」（root 与手动运行同口径）
+
+        root 用户的定时运行按手动运行处理：启动前不校验剩余时长，运行中不预扣、
+        不因余额耗尽熔断，结束后不结算扣费，只记录使用统计。
+
+        身份判定统一走 :class:`RootUserService`（按 mid 反查 pptr 角色，
+        fail-closed 视为非 root），预检 / 心跳 / 结算 / 重启兜底四处共用本判定，
+        避免各处各写一份豁免条件而漂移。
+        """
+        return await RootUserService.is_root(mid)
+
+    @staticmethod
     async def check_run_allowed(mid: int, session: AsyncSession) -> bool:
-        """定时工作流启动前校验：月卡生效中，或余额 > 0"""
+        """定时工作流启动前校验：月卡生效中，或余额 > 0
+
+        仅面向普通用户：root 由 :meth:`is_duration_exempt` 在调用方短路，不进入本方法。
+        """
         if await MembershipService.get_active_month_card(mid, session) is not None:
             return True
         account = await MembershipService.get_or_create_account(mid, session)
@@ -1554,10 +1571,14 @@ class MembershipService:
         幂等：``WorkflowRunRecord.settled_seconds`` 非 None 时跳过（心跳兜底已结算）。
 
         Returns:
-            本次补扣秒数（0 = 月卡免扣 / 无需补扣 / 已结算过）。
+            本次补扣秒数（0 = 月卡免扣 / root 豁免 / 无需补扣 / 已结算过）。
         """
         from app.models.database.workflow.models import WorkflowRunRecord
         from app.utils.depends.session_manager import DatabaseSessionManager
+
+        # root 与手动运行同口径：不校验已由预检短路，这里同样不扣费（只记使用统计）。
+        # 放在事务外：身份查询走 RPC，不能占着 run 行的行锁等外部服务。
+        chargeable = is_scheduled and not await MembershipService.is_duration_exempt(mid)
 
         try:
             async with DatabaseSessionManager.async_session() as session:
@@ -1575,9 +1596,9 @@ class MembershipService:
                 already_charged = await MembershipService._sum_run_charged(
                     session, run_id
                 )
-                # 只有定时任务扣费；手动调试 / 手动运行仅记使用统计（计划书 §3.1）
+                # 只有定时任务扣费；手动调试 / 手动运行 / root 的定时运行仅记使用统计
                 charged = 0
-                if is_scheduled:
+                if chargeable:
                     charged = await MembershipService.finalize_run(
                         mid,
                         run_seconds,
@@ -1631,7 +1652,7 @@ class MembershipService:
             async with DatabaseSessionManager.async_session() as session:
                 running = (
                     await session.exec(
-                        select(WorkflowRunRecord.run_id)
+                        select(WorkflowRunRecord.run_id, WorkflowRunRecord.mid)
                         .where(
                             WorkflowRunRecord.status == WorkflowRunStatusEnum.RUNNING,
                             WorkflowRunRecord.trigger_source
@@ -1647,17 +1668,36 @@ class MembershipService:
             logger.warning(f"[Membership] 计费心跳读取运行记录失败: {exc}")
             return
 
-        for run_id in running:
+        # 豁免判定（root）在行锁事务外完成：身份查询走 RPC，不能占着 run 行锁等外部服务。
+        # 豁免只是「不扣费 / 不熔断」，崩溃兜底收口仍要执行（否则僵尸 RUNNING 会永久
+        # 拦截该浏览器的新运行）。
+        exempt_mids: dict[int, bool] = {}
+        for run_id, mid in running:
             try:
-                await MembershipService._heartbeat_one(str(run_id), now)
+                mid_int = int(mid)
+                if mid_int not in exempt_mids:
+                    exempt_mids[mid_int] = await MembershipService.is_duration_exempt(
+                        mid_int
+                    )
+                await MembershipService._heartbeat_one(
+                    str(run_id), now, exempt=exempt_mids[mid_int]
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     f"[Membership] 心跳处理单条运行失败: run={run_id}, {exc}"
                 )
 
     @staticmethod
-    async def _heartbeat_one(run_id: str, now: datetime) -> None:
+    async def _heartbeat_one(
+        run_id: str, now: datetime, *, exempt: bool = False
+    ) -> None:
         """处理单条 RUNNING 运行的心跳（预扣 / 熔断 / 崩溃兜底）
+
+        Args:
+            run_id: 运行记录 ID
+            now: 本轮心跳的统一墙钟时间（同批次口径一致）
+            exempt: 是否免计费（root 与手动运行同口径）：不预扣、不熔断，
+                但崩溃兜底收口照常执行
 
         注意：使用统计（record_usage）只在兜底结算路径记录；
         正常运行的统计由 runner 最终结算统一记录，避免重复累加。
@@ -1712,17 +1752,19 @@ class MembershipService:
                 already_charged = await MembershipService._sum_run_charged(
                     session, current.run_id
                 )
-                target_total = math.ceil(run_seconds / 60.0) * 60
-                delta = max(target_total - already_charged, 0)
-                charged = await MembershipService._charge_run_delta(
-                    mid,
-                    delta,
-                    session,
-                    workflow_id=current.workflow_id,
-                    run_id=current.run_id,
-                    browser_id=browser_id,
-                    remark="定时任务运行会话丢失，兜底结算",
-                )
+                charged = 0
+                if not exempt:
+                    target_total = math.ceil(run_seconds / 60.0) * 60
+                    delta = max(target_total - already_charged, 0)
+                    charged = await MembershipService._charge_run_delta(
+                        mid,
+                        delta,
+                        session,
+                        workflow_id=current.workflow_id,
+                        run_id=current.run_id,
+                        browser_id=browser_id,
+                        remark="定时任务运行会话丢失，兜底结算",
+                    )
                 current.settled_seconds = already_charged + charged
                 # 状态迁移统一过状态机（RUNNING → FAILED）
                 current.status = ensure_transition(
@@ -1757,6 +1799,9 @@ class MembershipService:
                 return
 
             # 会话仍存活
+            if exempt:
+                # root 与手动运行同口径：不预扣、不熔断（余额为 0 也照常跑）
+                return
             if await MembershipService.get_active_month_card(mid, session) is not None:
                 return  # 月卡免扣
 

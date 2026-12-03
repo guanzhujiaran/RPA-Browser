@@ -371,7 +371,8 @@ async def _relaunch_one_unstarted(run: WorkflowRunRecord) -> str | None:
         return None
 
     # 不传 resume_from = 整轮从头跑。trigger_source 原样带入，SCHEDULE 仍走
-    # _precheck 的余额 / 计费校验；0 步 + 无资源记录保证没有可重复的外部副作用。
+    # _precheck 的余额 / 计费校验（root 免校验免计费，与手动运行同口径）；
+    # 0 步 + 无资源记录保证没有可重复的外部副作用。
     new_run_id = await launch_workflow_run(
         workflow,
         trigger_source=run.trigger_source,

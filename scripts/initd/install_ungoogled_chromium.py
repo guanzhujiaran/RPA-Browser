@@ -13,6 +13,7 @@ from app.models.core.browser.exec import (
     APPIMAGE_EXTRACTED_SUFFIX,
     APPIMAGE_INNER_EXEC_RELATIVE_PATH,
     BrowserExecInfoModel,
+    can_run_appimage_directly,
 )
 from app.utils.consts.browser_exe_info.browser_exec_info_utils import (
     get_browser_exec_infos,
@@ -74,17 +75,6 @@ def has_chrome(root_dir: str) -> bool:
 def is_extracted_appimage(appimage_path: str) -> bool:
     """AppImage 是否已经完整解包（以包内 chromium 是否存在为准）"""
     return has_chrome(appimage_path + APPIMAGE_EXTRACTED_SUFFIX)
-
-
-def can_run_appimage_directly() -> bool:
-    """当前环境能否直接执行 AppImage
-
-    type2 AppImage 依赖 FUSE 挂载：容器内通常既没有 /dev/fuse 也没有
-    fusermount，直接执行会报 "No suitable fusermount binary found on the $PATH"。
-    """
-    if not os.path.exists("/dev/fuse"):
-        return False
-    return bool(shutil.which("fusermount") or shutil.which("fusermount3"))
 
 
 # 同一版本的解包串行化：并发创建会话时避免重复解包、互删目录
@@ -173,16 +163,16 @@ async def extract_appimage(exec_info: BrowserExecInfoModel) -> bool:
 async def ensure_appimage_extracted(exec_info: BrowserExecInfoModel) -> str:
     """返回可用于启动浏览器的可执行文件路径，必要时先解包 AppImage
 
-    - 已解包：直接用解包产物（不依赖 FUSE，多实例共用同一份文件页）
-    - 未解包但当前环境能直接执行 AppImage（宿主机有 FUSE）：保持原有行为，
-      不额外占磁盘，宿主机 / VS Code 调试路径不回归
-    - 否则在首次真正使用时解包；失败则回落 AppImage 本体（日志已记录 ERROR）
+    - 当前环境能直接执行 AppImage（有 /dev/fuse + 挂载权限，含给了 FUSE 能力的
+      容器）：一律跑 AppImage 本体，不产生 `<xxx>.AppImage.squashfs-root`，
+      历史遗留的解包目录也不再使用；
+    - 完全没有 FUSE（例如没挂 /dev/fuse 的容器）：首次真正使用时解包并复用产物；
+      解包失败则回落 AppImage 本体（日志已记录 ERROR）。
     """
-    if is_extracted_appimage(exec_info.appimage_path):
-        return exec_info.exec_path
     if can_run_appimage_directly():
         return exec_info.appimage_path
-    await extract_appimage(exec_info)
+    if not is_extracted_appimage(exec_info.appimage_path):
+        await extract_appimage(exec_info)
     return exec_info.exec_path
 
 
@@ -309,7 +299,8 @@ async def install_one_executable(
     # 设置可执行权限
     os.chmod(exec_info.appimage_path, stat.S_IRWXU)
     logger.info(f"已设置可执行权限: {exec_info.appimage_path}")
-    # 新下载的镜像大概率马上要用：无 FUSE 的环境（生产容器）顺手解包，
+    # 新下载的镜像大概率马上要用：能 FUSE 挂载的环境直接就用 AppImage 本体，
+    # 只有完全没有 /dev/fuse 的环境才会在这里顺手解包；
     # 失败只记录 ERROR，不阻塞服务启动（运行时回落 AppImage）
     await ensure_appimage_extracted(exec_info)
 

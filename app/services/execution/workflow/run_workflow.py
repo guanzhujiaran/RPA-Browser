@@ -111,6 +111,17 @@ def _soft_fail_keywords() -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _queue_wait_forever(trigger_source: WorkflowRunTriggerEnum) -> bool:
+    """本次运行排队等浏览器启动名额是否不限时。
+
+    定时任务在后台执行、没有用户在等结果：内存紧张时按
+    ``browser_launch_queue_max_wait_time`` 排队超时只会把运行判失败，而用户并未
+    要求它必须立刻开始，因此应一直排队。手动运行是用户触发、盯着结果的交互请求，
+    保留超时报错，避免长期无反馈。
+    """
+    return trigger_source == WorkflowRunTriggerEnum.SCHEDULE
+
+
 async def _collect_resource_stats(run_id: str) -> RunResourceStats:
     """读取本次运行的资源记录统计
 
@@ -274,8 +285,12 @@ async def _precheck(
             browser_id=int(target_browser_id),
             reason="检测到僵尸运行残留（本实例已无存活执行），自动收口以放行新运行",
         )
-    # 时长权益校验：仅定时任务消耗时长（计划书 §3.1）；手动运行不校验不扣费
-    if trigger_source == WorkflowRunTriggerEnum.SCHEDULE:
+    # 时长权益校验：仅定时任务消耗时长（计划书 §3.1）；手动运行不校验不扣费。
+    # root 的定时运行与手动运行同一口径（不校验、不扣费、不熔断），豁免判定复用
+    # MembershipService.is_duration_exempt（心跳 / 结算 / 重启兜底共用同一实现）。
+    if trigger_source == WorkflowRunTriggerEnum.SCHEDULE and not (
+        await MembershipService.is_duration_exempt(int(workflow.mid))
+    ):
         async with DatabaseSessionManager.async_session() as membership_session:
             allowed = await MembershipService.check_run_allowed(
                 int(workflow.mid), membership_session
@@ -547,7 +562,11 @@ async def run_workflow(
     try:
         # ---------- 会话与页面（定时运行允许自动拉起；统一有头，见计划书 §5.17） ----------
         entry = await live_service.get_or_create_browser_session_entry(
-            mid=mid, browser_id=target_browser_id, headless=False
+            mid=mid,
+            browser_id=target_browser_id,
+            headless=False,
+            # 内存不足时等启动名额：定时任务一直排队，手动运行排队超时报错
+            queue_wait_forever=_queue_wait_forever(trigger_source),
         )
         # 同一浏览器上**允许多个工作流并行**（见 docs/多页面并行执行计划书.md §3），
         # 因此这里不再拒绝「已有运行」，只清理会话标记里已无存活 task 的僵尸项，
