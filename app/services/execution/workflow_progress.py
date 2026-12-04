@@ -52,6 +52,99 @@ _QUEUE_MAX_SIZE = 512
 #: 运行消息环形缓冲：新订阅者补发最近 N 条（同样只在内存里，不写盘）
 _LOG_BUFFER_SIZE = 1000
 
+#: 单条事件的固定开销估算（run_id / kind / 字段容器等），只用于字节预算计量
+_EVENT_OVERHEAD_BYTES = 256
+#: 单条事件的文案 / 错误文本硬上限（UTF-8 字节）：
+#: `error` 常是完整 traceback 或接口报文，还会被拼进 `text` 一起驻留内存与 SSE 帧。
+_MAX_EVENT_TEXT_BYTES = 8 * 1024
+
+
+def _log_buffer_max_bytes() -> int:
+    """单 run 运行消息环形缓冲的字节预算（0 = 只看条数）。"""
+    return max(0, int(settings.workflow_run_log_buffer_max_bytes or 0))
+
+
+def _log_queue_max_bytes() -> int:
+    """单个 SSE 订阅者运行消息队列的字节预算（0 = 只看条数）。"""
+    return max(0, int(settings.workflow_run_log_queue_max_bytes or 0))
+
+
+def _text_bytes(value: str | None) -> int:
+    """字符串的 UTF-8 字节数（None / 空串为 0）。"""
+    if not value:
+        return 0
+    return len(value.encode("utf-8", errors="ignore"))
+
+
+def event_bytes(event: WorkflowRunLogEvent) -> int:
+    """一条运行消息在内存里的近似体积（UTF-8 字节 + 固定开销）。
+
+    用于环形缓冲与 SSE 队列的**字节预算**：只按条数限流时，一条数 MB 的
+    detail 就能让 1000 条缓冲吃掉 GB 级内存（见《长跑运行内存加固计划书》§3.2）。
+    计量必须对同一对象稳定（put/get 两侧一致），所以只依赖事件字段。
+    """
+    return (
+        _text_bytes(event.text)
+        + _text_bytes(event.detail)
+        + _text_bytes(event.error)
+        + _text_bytes(event.action_id)
+        + _text_bytes(event.action_name)
+        + _text_bytes(event.level)
+        + _text_bytes(event.kind)
+        + _EVENT_OVERHEAD_BYTES
+    )
+
+
+def truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 **字节**硬截断文本（0 / 负数 = 不限制）。
+
+    不能用字符数代替：中文 1 字符 = 3 字节，按字符裁剪会让实际内存上限变成 3 倍。
+    """
+    if max_bytes <= 0:
+        return text
+    encoded = text.encode("utf-8", errors="ignore")
+    if len(encoded) <= max_bytes:
+        return text
+    # 截断处可能落在多字节字符中间：ignore 丢弃残缺尾字节，不会产生非法字符
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+class _LogEventQueue(asyncio.Queue[WorkflowRunLogEvent]):
+    """带字节预算的运行消息队列（单连接一个）。
+
+    在 asyncio.Queue 的条数上限之外再加一层字节预算：慢消费者只保留最新若干帧，
+    超预算丢最旧帧（与原先「队列满丢最旧」的策略一致，只是判据换成字节）。
+    """
+
+    def __init__(self, maxsize: int, max_bytes: int) -> None:
+        super().__init__(maxsize=maxsize)
+        self._max_bytes = max(0, int(max_bytes or 0))
+        self._queued_bytes = 0
+
+    @property
+    def queued_bytes(self) -> int:
+        """当前队列中待发送消息的字节总量。"""
+        return self._queued_bytes
+
+    def put_nowait(self, item: WorkflowRunLogEvent) -> None:  # type: ignore[override]
+        super().put_nowait(item)
+        self._queued_bytes += event_bytes(item)
+        self._trim_bytes()
+
+    def get_nowait(self) -> WorkflowRunLogEvent:  # type: ignore[override]
+        item = super().get_nowait()
+        self._queued_bytes = max(0, self._queued_bytes - event_bytes(item))
+        return item
+
+    def _trim_bytes(self) -> None:
+        """超出字节预算时丢最旧帧（至少保留最新一条，消息不能凭空消失）。"""
+        max_bytes = self._max_bytes or _log_queue_max_bytes()
+        if max_bytes <= 0:
+            return
+        while self._queued_bytes > max_bytes and self.qsize() > 1:
+            dropped = super().get_nowait()
+            self._queued_bytes = max(0, self._queued_bytes - event_bytes(dropped))
+
 
 @dataclass
 class LoopLayer:
@@ -102,8 +195,11 @@ def build_step_detail(result: object, *, max_length: int | None = None) -> str |
     的响应）。参数缺失 / 无内容时自动省略对应行。
 
     **打印与落库是两件事**：这里产出的 `detail` 只随 SSE 事件转发给前端，
-    既不写运行记录表也不进操作日志，不占硬盘，所以默认**不裁剪**
-    （`workflow_run_log_detail_max_length=0`）。需要给慢网络兜底时才配上限。
+    既不写运行记录表也不进操作日志，不占硬盘，所以默认**不按用户配置裁剪**
+    （`workflow_run_log_detail_max_length=0`）。但**不等于无上限**：硬上限
+    `workflow_run_log_detail_max_bytes`（默认 32KB）始终生效——长循环里一条数 MB
+    的 detail 会被 1000 条环形缓冲 + SSE 队列同步放大成 GB 级内存
+    （见《长跑运行内存加固计划书》§3.2）。
 
     敏感字段（`llm_api_key` / `token` 等）按操作日志同一套黑名单脱敏后再进 SSE——
     虽然不落库，也不该把密钥广播给前端。
@@ -112,8 +208,14 @@ def build_step_detail(result: object, *, max_length: int | None = None) -> str |
     """
     if result is None:
         return None
-    limit = (
+    configured = (
         settings.workflow_run_log_detail_max_length if max_length is None else max_length
+    )
+    hard_bytes = max(0, int(settings.workflow_run_log_detail_max_bytes or 0))
+    # 结构裁剪与硬上限取更严者：硬上限按字节，配置按字符（中文 1 字 = 3 字节，
+    # 因此用字节数当字符预算只是更严，不会超限）
+    limit = min(
+        [value for value in (int(configured or 0), hard_bytes) if value > 0] or [0]
     )
     lines: list[str] = []
 
@@ -140,7 +242,11 @@ def build_step_detail(result: object, *, max_length: int | None = None) -> str |
 
     if not lines:
         return None
-    return truncate_text("\n".join(lines), limit)
+    text = "\n".join(lines)
+    if configured and int(configured) > 0:
+        text = truncate_text(text, int(configured))
+    # 最后再用字节预算兜底（配置按字符、硬上限按字节，两者可能同时生效）
+    return truncate_utf8(text, hard_bytes)
 
 
 class WorkflowRunProgressBus:
@@ -231,8 +337,9 @@ class WorkflowRunLogBus:
         self._loop = loop
 
     def subscribe(self, run_id: str) -> asyncio.Queue[WorkflowRunLogEvent]:
-        queue: asyncio.Queue[WorkflowRunLogEvent] = asyncio.Queue(
-            maxsize=_QUEUE_MAX_SIZE
+        # 带字节预算的队列：慢消费者超预算时丢最旧帧，避免消息把连接内存撑爆
+        queue: asyncio.Queue[WorkflowRunLogEvent] = _LogEventQueue(
+            maxsize=_QUEUE_MAX_SIZE, max_bytes=_log_queue_max_bytes()
         )
         self._subscribers.setdefault(run_id, set()).add(queue)
         return queue
@@ -285,6 +392,42 @@ def get_run_reporter(run_id: str) -> "WorkflowRunProgressReporter | None":
     return workflow_run_reporters.get(run_id)
 
 
+def release_run_reporter(run_id: str) -> bool:
+    """摘除一次运行的上报器（幂等；不存在时返回 False）。
+
+    运行结束的**兜底摘除入口**：task 被取消 / 收口过程抛异常 / 根本没走到
+    ``flush()`` 时，`workflow_run_reporters` 里会留下一条已终态的键，连带整份
+    运行消息缓冲永久驻留（长循环下可达 GB 级）。调用点见
+    ``finalize_run_after_task`` 与周期任务 ``reap_finished_reporters``。
+    """
+    reporter = workflow_run_reporters.get(run_id)
+    if reporter is None:
+        return False
+    reporter.release()
+    return True
+
+
+def reap_finished_reporters() -> int:
+    """周期兜底：清掉「状态非 RUNNING 但仍在表里」的上报器残留。
+
+    Returns:
+        本次清掉的键数量。
+    """
+    stale = [
+        run_id
+        for run_id, reporter in workflow_run_reporters.items()
+        if reporter.data.is_terminal
+    ]
+    for run_id in stale:
+        release_run_reporter(run_id)
+    if stale:
+        logger.warning(
+            f"[WorkflowProgress] 清理已终态的运行上报器残留: {len(stale)} 个, "
+            f"run_ids={stale[:20]}"
+        )
+    return len(stale)
+
+
 class WorkflowRunProgressReporter:
     """单次运行的进度上报器
 
@@ -315,7 +458,10 @@ class WorkflowRunProgressReporter:
         self._persist_lock = asyncio.Lock()
         # ── 运行消息（步骤级明细）──
         self._log_seq = 0
-        self._log_buffer: deque[WorkflowRunLogEvent] = deque(maxlen=_LOG_BUFFER_SIZE)
+        # 条数上限由 _LOG_BUFFER_SIZE 兜底，字节预算由 _log_buffer_max_bytes()
+        # 在 append 时按「丢最旧」维护（见 _append_log）；两者与循环次数无关。
+        self._log_buffer: deque[WorkflowRunLogEvent] = deque()
+        self._log_buffer_bytes = 0
         self._step_started_at: float | None = None
         # ── 运行告警：被 on_error=continue 容忍的失败（= 降级执行）──
         # 这些失败不改变运行结论，但用户需要知道「哪些能力已经降级」，
@@ -340,8 +486,46 @@ class WorkflowRunProgressReporter:
         workflow_run_reporters[self._data.run_id] = self
 
     def history(self) -> list[WorkflowRunLogEvent]:
-        """最近的消息（新连接补发用；上限 `_LOG_BUFFER_SIZE`）。"""
+        """最近的消息（新连接补发用）。
+
+        受 `_LOG_BUFFER_SIZE`（条数）与 `workflow_run_log_buffer_max_bytes`
+        （字节）双重约束：返回的副本因此也受限，不会把整份巨型缓冲复制给新连接。
+        """
         return list(self._log_buffer)
+
+    @property
+    def log_buffer_bytes(self) -> int:
+        """环形缓冲当前占用的字节量（监控 / 单测断言用）。"""
+        return self._log_buffer_bytes
+
+    def _append_log(self, event: WorkflowRunLogEvent) -> None:
+        """写入环形缓冲并按字节预算丢最旧（至少保留最新一条）。"""
+        size = event_bytes(event)
+        self._log_buffer.append(event)
+        self._log_buffer_bytes += size
+        max_bytes = _log_buffer_max_bytes()
+        while self._log_buffer and (
+            len(self._log_buffer) > _LOG_BUFFER_SIZE
+            or (max_bytes > 0 and self._log_buffer_bytes > max_bytes)
+        ):
+            if len(self._log_buffer) <= 1:
+                # 单条消息本身就超预算：保留它（消息不能凭空消失），等下一轮再淘汰
+                break
+            dropped = self._log_buffer.popleft()
+            self._log_buffer_bytes = max(
+                0, self._log_buffer_bytes - event_bytes(dropped)
+            )
+
+    def release(self) -> None:
+        """摘除上报器并释放运行消息缓冲（幂等）。
+
+        **必定执行**：`flush()` 的 finally、`run_workflow` 收口段 finally、
+        `finalize_run_after_task`（task 结束回调）、以及周期任务
+        `reap_finished_reporters` 都会调用它。
+        """
+        workflow_run_reporters.pop(self._data.run_id, None)
+        self._log_buffer.clear()
+        self._log_buffer_bytes = 0
 
     # ─── 运行告警统计（被容忍的失败）───────────────────────
 
@@ -438,6 +622,20 @@ class WorkflowRunProgressReporter:
             depth: 嵌套层级（0=顶层步骤，1=最外层循环体内……），前端据此缩进。
         """
         self._log_seq += 1
+        # 单条事件硬上限：文案 / 错误 / 明细都不能无限长（0 表示不限制的配置
+        # 已被 build_step_detail 折算成硬上限，这里再兜一层，防止调用方直传大字符串）
+        text = truncate_utf8(text, _MAX_EVENT_TEXT_BYTES)
+        if error:
+            error = truncate_utf8(error, _MAX_EVENT_TEXT_BYTES)
+        if detail:
+            # 明细按配置的硬上限收口（下限取文案上限，避免配置成 0 时反而更大）
+            detail = truncate_utf8(
+                detail,
+                max(
+                    _MAX_EVENT_TEXT_BYTES,
+                    int(settings.workflow_run_log_detail_max_bytes or 0),
+                ),
+            )
         event = WorkflowRunLogEvent(
             run_id=self._data.run_id,
             seq=self._log_seq,
@@ -457,7 +655,7 @@ class WorkflowRunProgressReporter:
             loop_total=loop_total,
             depth=depth,
         )
-        self._log_buffer.append(event)
+        self._append_log(event)
         workflow_run_log_bus.publish(event)
 
     async def step_started(self, index: int, action_id: str, name: str = "") -> None:
@@ -807,7 +1005,28 @@ class WorkflowRunProgressReporter:
         error_message: str | None = None,
         duration_ms: float | None = None,
     ) -> WorkflowRunProgressData:
-        """运行收口：写入终态并推送终态帧（SSE 端收到后关闭连接）。"""
+        """运行收口：写入终态并推送终态帧（SSE 端收到后关闭连接）。
+
+        `release()` 放在 `finally`：即使推送 / 落库抛异常，也必定摘除上报器并
+        释放运行消息缓冲（否则已终态的键会连带 GB 级缓冲永久驻留）。
+        重复调用是幂等的（release 内部 pop 不存在的键是空操作）。
+        """
+        try:
+            return await self._flush_inner(
+                status=status,
+                error_message=error_message,
+                duration_ms=duration_ms,
+            )
+        finally:
+            self.release()
+
+    async def _flush_inner(
+        self,
+        *,
+        status: WorkflowRunStatusEnum | str,
+        error_message: str | None = None,
+        duration_ms: float | None = None,
+    ) -> WorkflowRunProgressData:
         self._data.status = str(status)
         self._data.error_message = error_message
         if duration_ms is not None:
@@ -853,8 +1072,8 @@ class WorkflowRunProgressReporter:
 
         await self._persist(force=True)
         self._publish()
-        # 运行已结束：不再需要补发缓冲（晚到的订阅者看 DB 快照即可）
-        workflow_run_reporters.pop(self._data.run_id, None)
+        # 运行已结束：不再需要补发缓冲（晚到的订阅者看 DB 快照即可）。
+        # 真正的摘除在 flush() 的 finally（这里不做，避免掩盖 release 的唯一入口）。
         return self._data
 
     # ── 内部：落库与推送 ─────────────────────────────────

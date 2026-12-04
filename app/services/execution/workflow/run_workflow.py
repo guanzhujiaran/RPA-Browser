@@ -47,6 +47,7 @@ from app.services.RPA_browser.session.live_service import live_service
 from app.services.RPA_browser.session.page_registry import page_registry
 from app.services.membership.membership_service import MembershipService
 from app.utils.depends.session_manager import DatabaseSessionManager
+from app.utils.memory_trim import trim_free_memory_after_run
 from app.services.execution.engine import ExecutionEngine
 from app.services.execution.workflow.guards import (
     _reap_dead_run,
@@ -684,9 +685,17 @@ async def run_workflow(
             if True:
                 # exclude_run_id 必须传：此处尚未 finish()，本次运行记录仍是 RUNNING，
                 # 不排除自身会被自己的记录挡住，表现为「运行已结束但浏览器一直开着」。
-                await _release_browser_after_run(
-                    mid, target_browser_id, exclude_run_id=run.run_id
-                )
+                # ⚠️ 必须容错：这里抛异常会中断整个 finally，跳过下面的终态落库与
+                # flush，运行记录永久停在 RUNNING（与上面两段清理保持同一口径）。
+                try:
+                    await _release_browser_after_run(
+                        mid, target_browser_id, exclude_run_id=run.run_id
+                    )
+                except Exception as exc:  # noqa: BLE001 - 回收失败不影响收口
+                    logger.warning(
+                        f"[WorkflowRunner] 回收浏览器会话失败（忽略）: "
+                        f"run={run.run_id}, {exc}"
+                    )
 
     # 协作式 / 强制停止：执行期间若收到「手动停止」请求，本次运行收口为 CANCELLED。
     # - 正常收口（SUCCESS）：步骤边界检测到停止标记 → 转 CANCELLED；
@@ -867,11 +876,25 @@ async def run_workflow(
     progress_data.resource_success = resource_stats.success
     progress_data.resource_failed = resource_stats.failed
     progress_data.resource_skipped = resource_stats.skipped
-    await progress_reporter.flush(
-        status=status,
-        error_message=error_message,
-        duration_ms=duration_ms,
-    )
+    # 终态帧必须推送（前端靠它关连接），但推送失败不能让协程抛出而跳过下面的清理：
+    # 报告器摘除 + 内存归还放在 finally，保证「已终态但仍在 workflow_run_reporters
+    # 里」的残留不会出现（见 docs/长跑运行内存加固计划书.md §3.3）。
+    try:
+        await progress_reporter.flush(
+            status=status,
+            error_message=error_message,
+            duration_ms=duration_ms,
+        )
+    except Exception as exc:  # noqa: BLE001 - 推送/落库失败只告警，收口清理仍要执行
+        logger.error(
+            f"[WorkflowRunner] 运行终态帧推送失败: run={run.run_id}, "
+            f"{type(exc).__name__}: {exc}"
+        )
+    finally:
+        # 兜底再摘一次（flush 内部也会释放）：幂等，且覆盖 flush 之前就抛异常的场景
+        progress_reporter.release()
+        # 长循环每轮都会产生大量临时对象：收口后 gc + 归还空闲页，避免堆高水位只涨不还
+        trim_free_memory_after_run()
     # 工作流卡片快照、结束通知、时长结算均由终态事件订阅者执行
     # （见 docs/工作流运行状态机计划书.md §6.2 / §6.5）
 

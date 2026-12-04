@@ -30,7 +30,6 @@ from app.models.common.exceptions.base_exception import (
     InvalidParamException,
 )
 from app.models.router.router_prefix import BrowserControlRouterPath
-from app.services.RPA_browser.session.page_health import is_usable, recover_page
 from app.models.runtime.browser_operation import (
     BrowserInfoResponse,
     ClearLoginStateBatchItemResult,
@@ -38,21 +37,17 @@ from app.models.runtime.browser_operation import (
     ClearLoginStateBatchResponse,
     ClearLoginStateRequest,
     ClearLoginStateResponse,
-    ClosePageRequest,
     CookieData,
     ExportCookiesBatchItemResult,
     ExportCookiesBatchRequest,
     ExportCookiesBatchResponse,
     ExportCookiesRequest,
     ExportCookiesResponse,
-    GetPageInfoRequest,
     ImportCookiesBatchItemResult,
     ImportCookiesBatchRequest,
     ImportCookiesBatchResponse,
     ImportCookiesRequest,
     ImportCookiesResponse,
-    OpenPageRequest,
-    SwitchPageRequest,
 )
 from app.models.runtime.operation_task import (
     OperationTaskCreatedResponse,
@@ -77,7 +72,6 @@ from app.utils.depends.security_depends import (
 from app.utils.depends.session_manager import DatabaseSessionManager
 from app.utils.depends.vip_depends import is_vip_user
 from loguru import logger
-from app.services.RPA_browser.session.page_registry import page_registry
 from ..base import new_operation_router
 
 router = new_operation_router()
@@ -373,115 +367,6 @@ async def _run_clear_task(
 
 
 # ============ 浏览器操作 API ============
-
-
-@router.post("/operation/open_page", summary="打开页面")
-async def open_page(
-    request: OpenPageRequest,
-    session: ActiveBrowserSession = Depends(require_active_browser_session()),
-) -> StandardResponse[dict]:
-    """在浏览器中打开指定URL"""
-    # page_index 为负数表示新建页面
-    if request.page_index < 0:
-        # 走页面注册表：满了先回收未标记页，再等待空位（不关工作流的页）
-        page = await session.browser_session.create_new_page_with_limit(
-            (session.mid, int(session.browser_id))
-        )
-        page_index = len(session.all_pages) - 1
-    else:
-        page = session.get_page(request.page_index)
-        page_index = request.page_index
-
-    # renderer 崩溃后 Page 对象不可再操作（is_closed 仍为 False，goto 直接 Page crashed），
-    # 先在同 context 重建页面（并直接导航到目标地址），再回填新的页面索引
-    if not is_usable(page):
-        logger.warning("[open_page] 目标页面已崩溃，重建后继续打开")
-        page = await recover_page(page, restore_url=request.url)
-        if page is None:
-            return error_response(
-                ResponseCode.BAD_REQUEST,
-                "页面已崩溃且无法重建（浏览器可能已退出），请重新打开浏览器",
-            )
-        all_pages = session.all_pages
-        page_index = all_pages.index(page) if page in all_pages else page_index
-        return success_response(
-            {"page_index": page_index, "url": request.url, "message": "页面已重建并打开"}
-        )
-
-    await page.goto(request.url)
-
-    return success_response(
-        {"page_index": page_index, "url": request.url, "message": "页面打开成功"}
-    )
-
-
-@router.post("/operation/close_page", summary="关闭页面")
-async def close_page(
-    request: ClosePageRequest,
-    session: ActiveBrowserSession = Depends(require_active_browser_session()),
-) -> StandardResponse[dict]:
-    """关闭指定页面（被工作流引用的页面不允许关闭）"""
-    page = session.get_page(request.page_index)
-
-    # 不能关闭最后一个页面
-    if len(session.all_pages) <= 1:
-        return error_response(ResponseCode.BAD_REQUEST, "无法关闭最后一个页面")
-
-    # 工作流占用检查：别名页（open_page 创建）不能手动关闭
-    alias = page_registry.find_alias(
-        (session.mid, int(session.browser_id)), page
-    )
-    logger.debug(
-        f"[close_page] index={request.page_index} aliases="
-        f"{page_registry.list_aliases((session.mid, int(session.browser_id)))} "
-        f"pages={len(session.all_pages)}"
-    )
-    if alias:
-        return error_response(
-            ResponseCode.BAD_REQUEST,
-            f"页面 {alias!r} 正在被工作流使用，不能手动关闭"
-            "（请先停止对应工作流或用 close_page 动作关闭）",
-        )
-
-    await page.close()
-
-    return success_response({"message": "页面关闭成功"})
-
-
-@router.post("/operation/switch_page", summary="切换页面")
-async def switch_page(
-    request: SwitchPageRequest,
-    session: ActiveBrowserSession = Depends(require_active_browser_session()),
-) -> StandardResponse[dict]:
-    """切换到指定页面"""
-    page = session.get_page(request.page_index)
-    await page.bring_to_front()
-
-    return success_response(
-        {"page_index": request.page_index, "message": "页面切换成功"}
-    )
-
-
-@router.post("/operation/get_page_info", summary="获取页面信息")
-async def get_page_info(
-    request: GetPageInfoRequest,
-    session: ActiveBrowserSession = Depends(require_active_browser_session()),
-) -> StandardResponse[dict]:
-    """获取指定页面的信息"""
-    page = session.get_page(request.page_index)
-    url = await page.evaluate("document.URL")
-    title = await page.title()
-    cookies = await page.context.cookies()
-
-    return success_response(
-        {
-            "page_index": request.page_index,
-            "url": url,
-            "title": title,
-            "cookies_count": len(cookies),
-            "message": "获取页面信息成功",
-        }
-    )
 
 
 @router.post(

@@ -36,6 +36,7 @@ from app.services.execution.actions.wait_for_response import (  # noqa: F401
 from app.services.execution.actions.page_actions import (  # noqa: F401
     ClosePageAction,
     OpenPageAction,
+    SwitchPageAction,
 )
 from app.services.execution.actions.screenshot import ScreenshotAction  # noqa: F401
 from app.services.execution.actions.llm import LLMAction  # noqa: F401

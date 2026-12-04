@@ -325,10 +325,20 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # 进度事件即时推送，替代前端轮询；心跳必须小于网关空闲超时。
     workflow_run_sse_heartbeat_interval: int = 15  # SSE 心跳间隔（秒）
     workflow_run_progress_persist_interval: float = 1.0  # 循环进度落库节流（秒）
-    # 运行消息 detail（步骤返回内容）最大字符数，0=不限制。
-    # 打印 ≠ 落库：SSE 消息只在内存里转发、不写盘，因此默认不裁剪，
-    # 需要给慢网络/大响应兜底时才设成具体字符数。
+    # 运行消息 detail（步骤返回内容）最大字符数，0=不限制「用户配置」。
+    # 打印 ≠ 落库：SSE 消息只在内存里转发、不写盘，因此这里默认不按用户配置裁剪，
+    # 但**不等于无上限**——detail 仍受下面的 workflow_run_log_detail_max_bytes
+    # 硬上限（UTF-8 字节）约束，见 docs/长跑运行内存加固计划书.md §3.2。
     workflow_run_log_detail_max_length: int = 0
+    # 单条运行消息 detail 的硬上限（UTF-8 字节）：0 只表示「不按用户配置裁剪」，
+    # 不表示无上限。长循环 + 大接口响应时，一条 detail 可达数 MB，1000 条缓冲
+    # 就能把主进程堆顶到 GB 级。
+    workflow_run_log_detail_max_bytes: int = 32 * 1024
+    # 单 run 运行消息环形缓冲的字节预算（0 = 只看条数）：超出后丢最旧消息，
+    # 保证「一个 run 常驻内存的日志对象量」与循环次数无关。
+    workflow_run_log_buffer_max_bytes: int = 8 * 1024 * 1024
+    # 单个 SSE 订阅者运行消息队列的字节预算（0 = 只看条数）：慢消费者超预算丢最旧帧。
+    workflow_run_log_queue_max_bytes: int = 8 * 1024 * 1024
 
     # ── 容错失败熔断（on_error=continue 的容忍上限）──
     # 一次运行里「被 on_error=continue 跳过」的失败步骤数达到该阈值时，即使顶层步骤
@@ -471,6 +481,19 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # 工作流控制流嵌套深度限制
     workflow_max_nesting_depth: int = 10  # 最大嵌套深度（Loop/IfElse）
 
+    # ── 循环通用护栏（与站点/业务无关，见 docs/长跑运行内存加固计划书.md §3.5）──
+    # 动作参数 max_iterations / max_duration_seconds 留空时回落到这两个默认值。
+    # 0 = 不限制（保持存量工作流行为不变）；超限时循环收口并记 WARNING，
+    # 按循环步骤自身的 on_error 策略决定「容忍继续」还是「判失败」。
+    workflow_loop_default_max_iterations: int = 0
+    workflow_loop_default_max_duration_seconds: float = 0.0
+
+    # ── 长跑内存归还（见 docs/长跑运行内存加固计划书.md §3.4）──
+    # 每次 run 收口后都会 gc.collect() + malloc_trim；这里的低频任务只在
+    # RSS 超过阈值时再回收一次，避免堆高水位只涨不还。
+    workflow_memory_trim_interval: int = 300  # 周期任务间隔（秒），0 = 关闭
+    workflow_memory_trim_rss_threshold_mb: int = 1024  # 仅 RSS 超过该值才回收
+
     # WebRTC 视频流配置（清晰度档位见计划书 §5.18）
     # 档位只调压缩率（JPEG 质量 / 编码码率）与帧率：采集分辨率恒为页面真实视口尺寸，
     # 切档不会改变画面尺寸 / 布局，因此没有分辨率相关配置项。
@@ -501,6 +524,18 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     action_log_max_payload_length: int = (
         4000  # params/result/variables 序列化后最大字符数
     )
+    # debug 模式（用户级调试开关）下单字段 payload 的上限，取代历史上的 0（不截断）。
+    # debug 仍保留「字段全记、成功也记」语义，但**不得**再放大成无上限：
+    # 长循环 + 完整变量池会把每条日志写成 1.5MB，堆直接被顶到 GB 级。
+    action_log_debug_max_payload_length: int = 64 * 1024
+    # 任何单条 payload（params / result_data / variables / 页面快照）的硬上限，
+    # 与用户配置、debug 配置取更严者；0 = 不限制（不推荐，仅保留逃生口）。
+    action_log_max_payload_hard_limit: int = 256 * 1024
+    # variables 的结构瘦身档位（调试模式下每步都记完整变量池，必须先控体积）：
+    # 单个字符串字符数、单个 dict/list 项数、最大递归深度。命中即补 `_truncated`。
+    action_log_variables_max_str_length: int = 2048
+    action_log_variables_max_items: int = 100
+    action_log_variables_max_depth: int = 4
     action_log_default_retention_days: int = (
         7  # 默认日志保留天数（超期由周期清理任务删除），0 表示永久保留
     )

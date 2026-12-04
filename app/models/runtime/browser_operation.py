@@ -2,6 +2,9 @@
 Runtime 模块 - 浏览器控制「操作」接口模型
 
 `/api/v1/rpa/browser/control/operation/*` 这一组**实时操作接口**的请求 / 响应模型。
+
+页面级操作（新建 / 关闭 / 切换）已收敛到执行接口 `/actions/execute` 的内置动作，
+本模块不再保留页面操作请求模型。
 （RPA action 的参数模型在 `app/models/execution/action_params.py`，与本模块无关。）
 """
 
@@ -13,34 +16,6 @@ from pydantic import field_validator, model_validator
 from sqlmodel import SQLModel, Field
 
 from app.config import settings
-
-
-# ============ 页面操作请求 ============
-
-
-class OpenPageRequest(SQLModel):
-    """打开页面请求"""
-
-    url: str = Field(..., description="要打开的URL")
-    page_index: int = Field(0, description="页面索引，-1表示新建页面")
-
-
-class ClosePageRequest(SQLModel):
-    """关闭页面请求"""
-
-    page_index: int = Field(0, description="要关闭的页面索引")
-
-
-class SwitchPageRequest(SQLModel):
-    """切换页面请求"""
-
-    page_index: int = Field(0, description="目标页面索引")
-
-
-class GetPageInfoRequest(SQLModel):
-    """获取页面信息请求"""
-
-    page_index: int = Field(0, description="页面索引")
 
 
 # ============ 清空登录态（换号） ============
@@ -498,10 +473,6 @@ class BrowserInfoResponse(SQLModel):
 
 
 __all__ = [
-    "OpenPageRequest",
-    "ClosePageRequest",
-    "SwitchPageRequest",
-    "GetPageInfoRequest",
     "ClearLoginStateRequest",
     "ClearLoginStateResponse",
     "ExportCookiesRequest",

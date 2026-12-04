@@ -15,7 +15,7 @@
    本就接受字符串，语义不变）。
 3. SSE / WebRTC 信令是长连接或双向实时通道，不是请求-响应，MCP 调用会挂住 ——
    用 ``EXCLUDED_OPERATIONS`` 按 **operation_id** 精确排除；不能按 tag 排除：
-   ``pages/list|switch|close`` 在既有代码里被打上了 ``WebRTC 视频流`` tag，
+   ``pages/list`` 在既有代码里被打上了 ``WebRTC 视频流`` tag，
    按 tag 排除会误伤页面管理能力。
 """
 

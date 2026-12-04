@@ -113,6 +113,22 @@ def register_background_tasks():
         coalesce=True,
     )
 
+    # 长跑内存回收 - 每 workflow_memory_trim_interval 秒执行一次（默认 300s）
+    # 长循环跑十几小时，堆高水位不会自己降：仅在 RSS 超过阈值时 gc.collect()
+    # 并把空闲页归还给 OS（0 = 关闭该任务）。见 docs/长跑运行内存加固计划书.md §3.4
+    if settings.workflow_memory_trim_interval > 0:
+        from app.utils.memory_trim import trim_memory_if_pressured
+
+        scheduler_manager_ist.add_interval_job(
+            func=trim_memory_if_pressured,
+            seconds=settings.workflow_memory_trim_interval,
+            id="workflow_memory_trim",
+            name="长跑内存回收",
+            misfire_grace_time=None,
+            max_instances=1,
+            coalesce=True,
+        )
+
     # Fork 上游自动同步 - 每 10 分钟执行一次（默认）
     # 扫描开启了 auto_sync_upstream 开关且上游有新版本的 Fork 副本，逐个同步并通知；
     # 本地修改过的副本跳过并通知，绝不自动覆盖（docs/fork-上游同步计划书.md §4.4）

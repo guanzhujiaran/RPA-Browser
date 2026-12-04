@@ -38,6 +38,7 @@ from app.services.execution.crud_service import (
 )
 from app.services.execution.run_tasks import workflow_run_tasks
 from app.services.execution.workflow.run_workflow import run_workflow
+from app.services.execution.workflow_progress import release_run_reporter
 
 
 async def launch_workflow_run(
@@ -201,6 +202,10 @@ async def finalize_run_after_task(run_id: str) -> bool:
         True 表示确实补收口了一条仍停留在 RUNNING 的记录。
     """
     workflow_run_tasks.clear(run_id)
+    # 运行消息上报器兜底摘除：正常路径由 flush() 摘除；task 被取消 / 收口过程抛异常 /
+    # 根本没走到 flush 时，这里保证「已终态但仍在 workflow_run_reporters 里」的键
+    # 与整份运行消息缓冲不会永久驻留（见 docs/长跑运行内存加固计划书.md §3.3）。
+    release_run_reporter(run_id)
     reaped = False
     record: WorkflowRunRecord | None = None
     try:

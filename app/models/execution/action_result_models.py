@@ -134,7 +134,18 @@ class NewPageResult(SQLModel):
 
     page_created: bool = Field(default=False, description="页面是否创建成功")
     page_count: int = Field(default=0, description="当前页面数")
+    page_index: int | None = Field(
+        default=None, description="新页面索引（0 基，与页面列表一致）"
+    )
     status: int | None = Field(default=None, description="HTTP 状态码")
+
+
+class SwitchPageResult(SQLModel):
+    """切换（激活）页面操作结果"""
+
+    page_index: int = Field(default=0, description="已激活的页面索引（0 基）")
+    url: str = Field(default="", description="目标页面 URL")
+    title: str = Field(default="", description="目标页面标题")
 
 
 class ScreenshotResult(SQLModel):
@@ -282,6 +293,7 @@ AllActionResult = (
     | GetWindowResult
     | NavigateResult
     | NewPageResult
+    | SwitchPageResult
     | ScreenshotResult
     | LLMResult
     | FetchExternalDataResult
@@ -317,6 +329,7 @@ BUILTIN_ACTION_RESULT_MAP: dict[str, Type[AllActionResult]] = {
     "get_window": GetWindowResult,
     "navigate": NavigateResult,
     "new_page": NewPageResult,
+    "switch_page": SwitchPageResult,
     "screenshot": ScreenshotResult,
     "llm": LLMResult,
     "fetch_external_data": FetchExternalDataResult,

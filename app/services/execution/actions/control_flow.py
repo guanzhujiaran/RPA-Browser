@@ -58,6 +58,7 @@ from app.services.execution.action_logger import (
     resolve_log_option,
 )
 from app.services.execution.crud_service import action_crud_svr
+from app.services.execution.loop_guard import LoopLimitGuard, build_loop_guard
 from app.services.execution.param_mapping import apply_param_mapping
 from app.utils.depends.session_manager import DatabaseSessionManager
 
@@ -679,12 +680,23 @@ class LoopStrategy(ExecutionStrategy):
                 action_name=BuiltinActionName.LOOP,
             )
 
+        # 通用护栏（轮次 / 时长上限）：默认 0=不限制，只数轮次与墙钟时长，
+        # 不含站点/业务判断（见 loop_guard 模块）。超限时返回失败，
+        # 由调用方（StepExecutor.execute_with_retry / _execute_chain）按 on_error 收口。
+        guard = build_loop_guard(
+            max_iterations=_cfg_get(params, "max_iterations"),
+            max_duration_seconds=_cfg_get(params, "max_duration_seconds"),
+            name=str(_cfg_get(params, "name") or step.action_id or "loop"),
+        )
+
         # 保存状态
         saved_state = self.context.save_state()
         self.context.current_depth += 1
 
         try:
             for index, item in loop_iterator:
+                if guard.check(index) is not None:
+                    break
                 iteration += 1
                 self.context.variables[loop_index_var] = index
                 self.context.variables[loop_item_var] = item
@@ -745,9 +757,17 @@ class LoopStrategy(ExecutionStrategy):
         # 旧实现恒返回 success=True，会把「迭代内步骤失败后中断」掩盖掉，
         # 导致复合动作整体谎报成功、错误无法定位。
         failed = next((r for r in results if not r.success), None)
+        # 护栏收口：优先反映已发生的结果失败，否则把护栏原因作为失败原因上报
+        guard_reason = guard.tripped_reason
+        if failed is not None:
+            error_text = failed.error
+        elif guard_reason is not None:
+            error_text = f"循环已按护栏收口：{guard_reason}"
+        else:
+            error_text = None
         return ActionResult(
-            success=failed is None,
-            error=failed.error if failed else None,
+            success=failed is None and guard_reason is None,
+            error=error_text,
             data=LoopResult(
                 iterations=iteration,
                 total_results=len(results),
@@ -755,7 +775,7 @@ class LoopStrategy(ExecutionStrategy):
                     {"action_id": r.action_id, "success": r.success, "error": r.error}
                     for r in results
                 ],
-                was_broken=was_broken,
+                was_broken=was_broken or guard_reason is not None,
                 was_continued=was_continued,
             ),
             execution_time=sum(r.execution_time for r in results),
@@ -1144,6 +1164,14 @@ class LoopAction(BaseAction[LoopParams]):
         context = ExecutionContext(self.variables, self.exec_meta)
         executor = StepExecutor(context, self.page, self.mid)
 
+        # 通用护栏（轮次 / 时长上限，默认 0=不限制）：只数轮次与墙钟时长，
+        # 不含站点/业务判断；超限即收口并记 WARNING（见 loop_guard 模块）。
+        guard: LoopLimitGuard = build_loop_guard(
+            max_iterations=getattr(self.params, "max_iterations", None),
+            max_duration_seconds=getattr(self.params, "max_duration_seconds", None),
+            name=str(getattr(self.params, "name", None) or self.action_name or "loop"),
+        )
+
         # 解析 param_mapping
         param_mapping: dict[str, str] = (
             getattr(self.params, "param_mapping", None) or {}
@@ -1195,6 +1223,8 @@ class LoopAction(BaseAction[LoopParams]):
         if resolved_items is not None:
             # ---------- 列表迭代（json_list / variable / expression） ----------
             for i, item_value in enumerate(resolved_items):
+                if guard.check(i) is not None:
+                    break
                 context.variables[loop_index_var] = i
                 context.variables[loop_item_var] = item_value
                 # 每次迭代开始前评估 break 条件
@@ -1223,6 +1253,8 @@ class LoopAction(BaseAction[LoopParams]):
         elif effective_count > 0:
             # ---------- 固定次数循环（旧 loop_count / 新 count 同构） ----------
             for i in range(effective_count):
+                if guard.check(i) is not None:
+                    break
                 context.variables[loop_index_var] = i
                 context.variables[loop_item_var] = None
                 # 每次迭代开始前评估 break 条件
@@ -1256,6 +1288,8 @@ class LoopAction(BaseAction[LoopParams]):
             # while 条件循环（轮末重新求值；不参与 param_mapping 与 break/continue 门控）
             loop_i = 0
             while safe_evaluate_condition(loop_while, context.variables):
+                if guard.check(loop_i) is not None:
+                    break
                 context.variables[loop_index_var] = loop_i
                 context.variables[loop_item_var] = None
                 child_results = await self._execute_children_with_condition(
@@ -1276,6 +1310,8 @@ class LoopAction(BaseAction[LoopParams]):
             # until 条件循环（轮末求值退出）
             loop_i = 0
             while True:
+                if guard.check(loop_i) is not None:
+                    break
                 context.variables[loop_index_var] = loop_i
                 context.variables[loop_item_var] = None
                 child_results = await self._execute_children_with_condition(
@@ -1328,6 +1364,11 @@ class LoopAction(BaseAction[LoopParams]):
                 None,
             ) or f"循环内第 {entry.get('iteration')} 步执行失败（无错误详情）"
             break
+
+        # 护栏收口：只有在没有更具体的步骤失败时才用护栏原因，保证错误可读
+        guard_reason = guard.tripped_reason
+        if failed_error is None and guard_reason is not None:
+            failed_error = f"循环已按护栏收口：{guard_reason}"
 
         return ActionResult(
             success=failed_error is None,

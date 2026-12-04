@@ -38,6 +38,7 @@ from typing import Any, Callable, Coroutine, List, Protocol
 
 from loguru import logger
 
+from app.config import settings
 from app.models.execution.action_params import BuiltinActionType, OnErrorEnum
 from app.models.execution.condition_models import (
     ConditionRule,
@@ -46,6 +47,7 @@ from app.models.execution.condition_models import (
 )
 from app.services.execution.actions.base import ActionResult
 from app.services.execution.actions.safe_eval import safe_evaluate_condition
+from app.services.execution.loop_guard import LoopLimitGuard, build_loop_guard
 from app.services.execution.param_mapping import apply_param_mapping
 from app.services.execution.scope import Scope
 
@@ -173,6 +175,10 @@ class LoopStep(StepNode):
     continue_condition: ConditionRule | None = None
     # 每轮结束后的固定间隔（秒，0=不等待）。成功/失败都等，语义类似 finally。
     iteration_wait_seconds: float = 0.0
+    #: 通用护栏（`LoopParams.max_iterations` / `max_duration_seconds`，0=不限制）：
+    #: 只数轮次与墙钟时长，不含任何站点/业务判断，见 loop_guard 模块说明。
+    max_iterations: int = 0
+    max_duration_seconds: float = 0.0
 
     def _resolve_loop_name(self, scope: Scope) -> str:
         """解析循环显示名（支持 {{var}} 模板，如 '处理 {{loop_item.title}}'）。
@@ -311,19 +317,27 @@ class LoopStep(StepNode):
         # 运行时解析 loop_items
         resolved_items = self._resolve_loop_items(scope)
 
+        # 通用护栏（轮次 / 时长上限）：一次循环实例一个，默认 0=不限制。
+        # 只数轮次与墙钟时长，不含站点/业务判断（见 loop_guard 模块）。
+        guard = build_loop_guard(
+            max_iterations=self.max_iterations,
+            max_duration_seconds=self.max_duration_seconds,
+            name=self._resolve_loop_name(scope),
+        )
+
         loop_depth = scope.loop_nesting + 1
         scope.loop_nesting += 1
         try:
             if resolved_items:
                 results, rounds = await self._loop_by_items(
-                    scope, executor, resolved_items
+                    scope, executor, resolved_items, guard
                 )
             elif self.count is not None:
-                results, rounds = await self._loop_by_count(scope, executor)
+                results, rounds = await self._loop_by_count(scope, executor, guard)
             elif self.loop_condition:
-                results, rounds = await self._loop_by_while(scope, executor)
+                results, rounds = await self._loop_by_while(scope, executor, guard)
             elif self.loop_until:
-                results, rounds = await self._loop_by_until(scope, executor)
+                results, rounds = await self._loop_by_until(scope, executor, guard)
         finally:
             scope.loop_nesting -= 1
             # 每层循环结束都上报（打印是全量的）；上报器内部只在「被跟踪的
@@ -371,6 +385,19 @@ class LoopStep(StepNode):
             logger.warning(
                 f"[LoopStep] {self.action_id}: {data['warning']}"
             )
+        # ── 护栏收口：按本步骤的 on_error 策略决定「容忍继续」还是「判失败」──
+        # 护栏本身只记 WARNING（loop_guard 内），这里负责把结论落到运行结果上：
+        # continue 语义下不翻转运行结论（但要留下可读摘要），其余策略一律判失败。
+        guard_reason = guard.tripped_reason
+        if guard_reason is not None:
+            data["guard_stopped"] = guard_reason
+            if self.on_error != OnErrorEnum.CONTINUE:
+                failed = failed or ActionResult(
+                    success=False,
+                    error=f"循环已按护栏收口：{guard_reason}",
+                    action_id=self.action_id,
+                    action_name="loop",
+                )
         if failed is not None:
             error_text = failed.error
         elif first_tolerated is not None:
@@ -382,7 +409,11 @@ class LoopStep(StepNode):
                 f"首个错误: {first_tolerated.error or '未知错误'}"
             )
         else:
-            error_text = None
+            error_text = (
+                f"循环已按护栏收口（{guard_reason}），按 on_error=continue 继续"
+                if guard_reason is not None
+                else None
+            )
         return ActionResult(
             success=failed is None,
             error=error_text,
@@ -392,13 +423,20 @@ class LoopStep(StepNode):
         )
 
     async def _loop_by_items(
-        self, scope: Scope, executor: ActionExecutor, items: list[Any]
+        self,
+        scope: Scope,
+        executor: ActionExecutor,
+        items: list[Any],
+        guard: LoopLimitGuard,
     ) -> tuple[list[ActionResult], int]:
         """遍历 items 列表执行循环体（返回步骤结果与实际轮次）"""
         results = []
         rounds = 0
         for i, item_value in enumerate(items):
             if scope.is_cancelled():
+                break
+            # 通用护栏：超过轮次/时长上限即收口本轮循环（记 WARNING，不抛异常）
+            if guard.check(i) is not None:
                 break
             scope.set(self.loop_index_var, i)
             scope.set(self.loop_item_var, item_value)
@@ -419,12 +457,14 @@ class LoopStep(StepNode):
         return results, rounds
 
     async def _loop_by_count(
-        self, scope: Scope, executor: ActionExecutor
+        self, scope: Scope, executor: ActionExecutor, guard: LoopLimitGuard
     ) -> tuple[list[ActionResult], int]:
         results = []
         rounds = 0
         for i in range(self.count):
             if scope.is_cancelled():
+                break
+            if guard.check(i) is not None:
                 break
             scope.set(self.loop_index_var, i)
             await self._report_iteration(scope, i, self.count or 0)
@@ -443,13 +483,15 @@ class LoopStep(StepNode):
         return results, rounds
 
     async def _loop_by_while(
-        self, scope: Scope, executor: ActionExecutor
+        self, scope: Scope, executor: ActionExecutor, guard: LoopLimitGuard
     ) -> tuple[list[ActionResult], int]:
         results = []
         rounds = 0
         i = 0
         while safe_evaluate_condition(self.loop_condition, scope.snapshot()):
             if scope.is_cancelled():
+                break
+            if guard.check(i) is not None:
                 break
             scope.set(self.loop_index_var, i)
             # while 循环总轮次不可知：上报 0，前端走不确定态
@@ -471,13 +513,15 @@ class LoopStep(StepNode):
         return results, rounds
 
     async def _loop_by_until(
-        self, scope: Scope, executor: ActionExecutor
+        self, scope: Scope, executor: ActionExecutor, guard: LoopLimitGuard
     ) -> tuple[list[ActionResult], int]:
         results = []
         rounds = 0
         i = 0
         while True:
             if scope.is_cancelled():
+                break
+            if guard.check(i) is not None:
                 break
             scope.set(self.loop_index_var, i)
             # until 循环的总轮次运行时才可知，上报 0（前端显示不确定态）
@@ -1092,6 +1136,17 @@ class PipelineBuilder:
                         continue_condition=continue_condition,
                         iteration_wait_seconds=float(
                             PipelineBuilder._get_param(s, "iteration_wait_seconds") or 0
+                        ),
+                        # 通用护栏：参数留空（None）时回落服务端默认值（0=不限制）
+                        max_iterations=int(
+                            PipelineBuilder._get_param(s, "max_iterations") or 0
+                        )
+                        or int(settings.workflow_loop_default_max_iterations or 0),
+                        max_duration_seconds=float(
+                            PipelineBuilder._get_param(s, "max_duration_seconds") or 0
+                        )
+                        or float(
+                            settings.workflow_loop_default_max_duration_seconds or 0
                         ),
                     )
                 )

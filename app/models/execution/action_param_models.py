@@ -1406,6 +1406,26 @@ class LoopParams(BaseActionParams):
         ),
     )
 
+    # ── 通用护栏（与站点/业务无关，见 docs/长跑运行内存加固计划书.md §3.5）──
+    # 留空（None）时回落服务端配置 workflow_loop_default_max_*；0 = 不限制。
+    # 超限时循环收口并记 WARNING，按本步骤的 on_error 策略决定判失败还是容忍。
+    max_iterations: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "通用护栏：单次循环最多执行轮次；留空用服务端配置，0 = 不限制。"
+            "防止循环条件写错 / 数据源异常膨胀导致无限跑"
+        ),
+    )
+    max_duration_seconds: float | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "通用护栏：单次循环最长运行秒数；留空用服务端配置，0 = 不限制。"
+            "长循环超过该时长即收口（不是等待，而是中止循环）"
+        ),
+    )
+
     # ── 循环体 ──
     loopBranch: list["WorkflowStep"] | None = Field(
         default=None, description="循环分支步骤"
@@ -1518,9 +1538,43 @@ class OpenPageParams(BaseActionParams):
 
 
 class ClosePageParams(BaseActionParams):
-    """关闭指定别名的页面并释放容量（唤醒等待中的 open_page）。"""
+    """关闭页面（按别名或按页面索引，二选一）。
 
-    name: str = Field(max_length=64, description="要关闭的页面别名（不能是 main）")
+    - ``name``：工作流里 ``open_page`` 打开的别名页，运行结束时由 ``close_owned``
+      兜底清理，工作流内显式关闭可提前释放容量；
+    - ``page_index``：与 ``/pages/list`` 下发的索引一致，供手动 / 调试场景关闭
+      某个标签页（该页被工作流别名占用时拒绝关闭，避免砸掉正在跑的页面）。
+    """
+
+    name: str | None = Field(
+        default=None, max_length=64, description="要关闭的页面别名（不能是 main）"
+    )
+    page_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="要关闭的页面索引（0 基，与页面列表一致）；与 name 二选一",
+    )
+
+    @model_validator(mode="after")
+    def check_target(self) -> "ClosePageParams":
+        if self.name is None and self.page_index is None:
+            raise ValueError("必须提供 name 或 page_index 之一")
+        # 与 page_registry.DEFAULT_PAGE_ALIAS 一致；模型层不反向依赖服务层，故写字面量
+        if self.name == "main":
+            raise ValueError("不能关闭默认页面 main")
+        return self
+
+
+class SwitchPageParams(BaseActionParams):
+    """激活指定索引的页面（``bring_to_front``）。
+
+    页面索引与 ``/pages/list`` 下发的一致（0 基）；索引越界或目标页已关闭时
+    返回可读业务错误，不做静默兜底。
+    """
+
+    page_index: int = Field(
+        ge=0, description="目标页面索引（0 基，与页面列表一致）"
+    )
 
 
 class ParallelBranch(SQLModel):
@@ -1582,6 +1636,7 @@ AllActionParams = (
     | CompositeParams
     | OpenPageParams
     | ClosePageParams
+    | SwitchPageParams
     | ParallelParams
     | PressParams
     | WaitForResponseParams
@@ -1625,6 +1680,7 @@ BUILTIN_ACTION_PARAMS_MAP: dict[str, Type[AllActionParams]] = {
     "composite": CompositeParams,
     "open_page": OpenPageParams,
     "close_page": ClosePageParams,
+    "switch_page": SwitchPageParams,
     "parallel": ParallelParams,
     "press": PressParams,
     "wait_for_response": WaitForResponseParams,

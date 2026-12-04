@@ -70,6 +70,24 @@ def _truncate_error_message(value: Any) -> str | None:
     return text or None
 
 
+def _payload_hard_limit() -> int:
+    """任何单条 payload 的硬上限（字符数，0 = 不限制）。
+
+    与「用户/动作配置」和「debug 配置」取更严者：**0 只表示不按该级配置裁剪，
+    不等于无上限**（见《长跑运行内存加固计划书》§3.1）。
+    """
+    return max(0, int(settings.action_log_max_payload_hard_limit or 0))
+
+
+def _effective_payload_limit(configured: int | None) -> int:
+    """把「用户配置 + 硬上限」折算成一个生效上限（0 = 不限制）。
+
+    取两者的较小正数：用户配 4000 → 4000；用户配 0（不裁剪）→ 硬上限。
+    """
+    limits = [v for v in (int(configured or 0), _payload_hard_limit()) if v > 0]
+    return min(limits) if limits else 0
+
+
 def _build_result_payload(result: Any, success: bool) -> Dict[str, Any]:
     """构造 ``result_data`` 列的内容。
 
@@ -172,9 +190,14 @@ def invalidate_cache(mid: int | str | None = None) -> None:
 def _normalize_debug(option: Optional[ActionLogOption]) -> Optional[ActionLogOption]:
     """debug 模式归一化（用户级调试开关，见调度外壳计划书 §9.8）。
 
-    `debug=True` 时强制全量采集：入参 / 结果 / 变量全记、成功也记、
-    payload 不截断（`max_payload_length=0`）；保留期与普通日志一致，
-    不做单独管理。幂等：已归一化的配置再走一次不变。
+    `debug=True` 时强制全量采集：入参 / 结果 / 变量全记、成功也记。
+    **payload 不再无上限**：上限改为独立的
+    ``settings.action_log_debug_max_payload_length``（默认 64KB），
+    与用户配置 / 硬上限取更严者（见《长跑运行内存加固计划书》§3.1）。
+
+    历史行为（`max_payload_length=0` = 不截断）正是生产堆被顶到 GB 级的根因：
+    长循环每一步都把完整变量池（含接口原始响应）落库，单条 1.5MB。
+    保留期与普通日志一致，不做单独管理。幂等：已归一化的配置再走一次不变。
     """
     if option is None or not option.debug:
         return option
@@ -186,7 +209,7 @@ def _normalize_debug(option: Optional[ActionLogOption]) -> Optional[ActionLogOpt
             "record_variables": True,
             "record_page_snapshot": True,
             "only_on_error": False,
-            "max_payload_length": 0,
+            "max_payload_length": int(settings.action_log_debug_max_payload_length),
         }
     )
 
@@ -347,7 +370,7 @@ async def _do_save(
 
     # 页面快照只在「失败 + 开关开」时采集：成功没有排查价值，且体积远大于其他字段
     page_snapshot = (
-        await _capture_page_snapshot(ctx.page, option.max_payload_length)
+        await _capture_page_snapshot(ctx.page, _effective_payload_limit(option.max_payload_length))
         if (option.record_page_snapshot and not success)
         else None
     )
@@ -376,6 +399,7 @@ async def _do_save(
             _truncate_payload(
                 _redact_sensitive(_safe_jsonify(ctx.params)),
                 option.max_payload_length,
+                hard_limit=_payload_hard_limit(),
             )
             if option.record_params
             else None
@@ -384,20 +408,25 @@ async def _do_save(
             _truncate_payload(
                 _redact_sensitive(_safe_jsonify(result_payload)),
                 option.max_payload_length,
+                hard_limit=_payload_hard_limit(),
             )
             if option.record_result
             else None
         ),
         variables=(
+            # variables 是调试模式下的**唯一大头**（完整变量池含接口原始响应）：
+            # 先做有界转换（深度/项数/字符串长度），再走通用硬上限，
+            # 避免「先全量深拷贝 1.5MB 再裁剪」的临时对象峰值。
             _truncate_payload(
-                _redact_sensitive(_safe_jsonify(ctx.variables)),
+                _redact_sensitive(_safe_jsonify_variables(ctx.variables)),
                 option.max_payload_length,
+                hard_limit=_payload_hard_limit(),
             )
             if option.record_variables
             else None
         ),
         page_snapshot=page_snapshot,
-        logs=normalize_logs(getattr(result, "logs", None)),
+        logs=_bound_log_lines(getattr(result, "logs", None)),
         error_message=_truncate_error_message(getattr(result, "error", None)),
         execution_time=float(getattr(result, "execution_time", 0.0) or 0.0),
         started_at=ctx.started_at,
@@ -583,6 +612,94 @@ def _safe_jsonify(value: Any) -> Dict | None:
         return {"_serialization_error": str(traceback.format_exc())}
 
 
+def _safe_jsonify_variables(value: Any) -> Dict | None:
+    """variables 专用：**边转换边瘦身**，不产生完整深拷贝。
+
+    调试模式下每步都记完整变量池，其中的接口原始响应（列表 + 大文本）是唯一
+    体积大头。旧的 `_safe_jsonify` 先整份深拷贝、再交给 `_truncate_payload` 裁剪，
+    峰值内存是 2 倍 payload；这里在转换阶段就按档位限制：
+
+    - 递归深度 ≤ `action_log_variables_max_depth`(4)；
+    - 单个 dict / list ≤ `action_log_variables_max_items`(100) 项；
+    - 单个字符串 ≤ `action_log_variables_max_str_length`(2048) 字符。
+
+    任一项被裁剪即在顶层补 `_truncated: true`（前端/排查脚本据此知道内容不完整）。
+    """
+    if value is None:
+        return None
+    try:
+        data, truncated = _to_jsonable_bounded(value, 0)
+        if not isinstance(data, dict):
+            data = {"value": data}
+        if truncated:
+            data["_truncated"] = True
+        return data
+    except Exception:
+        return {"_serialization_error": str(traceback.format_exc())}
+
+
+def _to_jsonable_bounded(value: Any, depth: int) -> tuple[Any, bool]:
+    """把任意值转为可 JSON 结构，同时按配置档位裁剪。
+
+    Returns:
+        (转换结果, 是否发生裁剪)。裁剪位置用 `_TRUNCATED_MARK` 标注，
+        列表 / dict 超项时追加 `{"_truncated_items": N}`。
+    """
+    max_depth = max(0, int(settings.action_log_variables_max_depth or 0))
+    max_items = max(1, int(settings.action_log_variables_max_items or 0))
+    max_str = max(1, int(settings.action_log_variables_max_str_length or 0))
+
+    if depth > max_depth:
+        return _TRUNCATED_MARK, True
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, False
+    if isinstance(value, str):
+        if len(value) <= max_str:
+            return value, False
+        return value[:max_str] + _TRUNCATED_MARK, True
+    if isinstance(value, datetime):
+        return value.isoformat(), False
+    if hasattr(value, "model_dump"):
+        try:
+            return _to_jsonable_bounded(value.model_dump(), depth + 1)
+        except Exception:
+            return str(value)[:max_str], True
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        truncated = False
+        for index, (key, item) in enumerate(value.items()):
+            if index >= max_items:
+                out["_truncated_items"] = len(value) - index
+                truncated = True
+                break
+            key_text = str(key)
+            if len(key_text) > 200:
+                key_text = key_text[:200] + _TRUNCATED_MARK
+                truncated = True
+            out[key_text], item_truncated = _to_jsonable_bounded(item, depth + 1)
+            truncated = truncated or item_truncated
+        return out, truncated
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+        out_list: list[Any] = []
+        truncated = False
+        for index, item in enumerate(items):
+            if index >= max_items:
+                out_list.append({"_truncated_items": len(items) - index})
+                truncated = True
+                break
+            converted, item_truncated = _to_jsonable_bounded(item, depth + 1)
+            out_list.append(converted)
+            truncated = truncated or item_truncated
+        return out_list, truncated
+    if callable(value):
+        return f"<callable {getattr(value, '__name__', 'anonymous')}>", False
+    text = str(value)
+    if len(text) > max_str:
+        return text[:max_str] + _TRUNCATED_MARK, True
+    return text, False
+
+
 # 截断标记：字符串被裁剪 / 列表项被裁剪时追加
 _TRUNCATED_MARK = "…(已截断)"
 
@@ -595,20 +712,30 @@ def _dumps(value: Any) -> str:
         return str(value)
 
 
-def _truncate_payload(data: Dict | None, max_length: int) -> Dict | None:
-    """按 max_payload_length 压缩已序列化的 payload（0 表示不限制）。
+def _truncate_payload(
+    data: Dict | None, max_length: int, *, hard_limit: int | None = None
+) -> Dict | None:
+    """压缩已序列化的 payload（保持 JSON 结构）。
+
+    Args:
+        max_length: 用户/动作配置的上限；0 = 不按该级配置裁剪。
+        hard_limit: 硬上限（默认取 `action_log_max_payload_hard_limit`）；
+            0 = 不限制。两者取较小正数生效——**0 不等于无上限**。
 
     未超阈值原样返回；超阈值时**保持 JSON 结构**递归裁剪：dict 的键全部保留
     （预算按剩余键数均分），字符串超预算则截断、列表超预算只留前缀并追加统计。
     这样既压掉整包接口响应（如抽奖列表 items 及其 raw），又不丢 status_code /
     url / elapsed / is_json 等可读字段；整体裁剪后在顶层补 `_truncated` 标记。
     """
-    if data is None or not max_length or max_length <= 0:
+    hard = _payload_hard_limit() if hard_limit is None else max(0, int(hard_limit))
+    limits = [value for value in (int(max_length or 0), hard) if value > 0]
+    effective = min(limits) if limits else 0
+    if data is None or effective <= 0:
         return data
     serialized = _dumps(data)
-    if len(serialized) <= max_length:
+    if len(serialized) <= effective:
         return data
-    shrunk = _shrink_value(data, max_length)
+    shrunk = _shrink_value(data, effective)
     if not isinstance(shrunk, dict):
         shrunk = {"value": shrunk}
     shrunk["_truncated"] = True
@@ -663,6 +790,30 @@ def normalize_logs(value: Any) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [v if isinstance(v, str) else str(v) for v in value]
     return [str(value)]
+
+
+#: `logs` 列（List[str]）的体积上限：条数与单行字符数。
+#: 复合 / 循环动作会把所有子步骤日志逐层冒泡，长循环下可累积成几千行；
+#: 它与 variables 一样属于「单条记录的一部分」，必须有硬上限。
+_LOGS_MAX_LINES = 200
+_LOGS_MAX_LINE_LENGTH = 2048
+
+
+def _bound_log_lines(value: Any) -> list[str]:
+    """把过程日志规范成字符串列表并压到体积上限内（写入侧专用）。
+
+    只约束**新写入**的记录；读取侧仍用 :func:`normalize_logs` 原样还原历史数据。
+    """
+    lines = normalize_logs(value)
+    if len(lines) > _LOGS_MAX_LINES:
+        dropped = len(lines) - _LOGS_MAX_LINES
+        lines = lines[:_LOGS_MAX_LINES] + [f"{_TRUNCATED_MARK} 其余 {dropped} 行已省略"]
+    return [
+        line
+        if len(line) <= _LOGS_MAX_LINE_LENGTH
+        else line[:_LOGS_MAX_LINE_LENGTH] + _TRUNCATED_MARK
+        for line in lines
+    ]
 
 
 def _to_jsonable(value: Any, depth: int = 0) -> Any:

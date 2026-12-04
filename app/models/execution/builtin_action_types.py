@@ -74,7 +74,8 @@ class BuiltinActionDesc(StrEnumAutoDoc):
     WAIT_FOR_URL = "等待页面 URL 匹配（glob / regex，超时即失败）"
 
     OPEN_PAGE = "按别名打开页面（页面满时等待空位，不会关闭其它页面）"
-    CLOSE_PAGE = "关闭指定别名的页面并释放容量"
+    CLOSE_PAGE = "关闭页面（按别名或页面索引）"
+    SWITCH_PAGE = "激活指定索引的页面（置前）"
 
     IF_ELSE = "根据条件执行 true/false 分支"
     LOOP = "循环执行"
@@ -114,6 +115,7 @@ class BuiltinActionName(StrEnumAutoDoc):
     WAIT_FOR_URL = "等待 URL"
     OPEN_PAGE = "打开页面"
     CLOSE_PAGE = "关闭页面"
+    SWITCH_PAGE = "切换页面"
     PARALLEL = "并行分支"
 
 
@@ -164,6 +166,7 @@ class BuiltinActionIconId(IntEnumAutoDoc):
     WAIT_FOR_URL = 56  # 莫德雷德_3
     OPEN_PAGE = 59  # 阿尔托莉雅·潘德拉贡〔Alter〕_3
     CLOSE_PAGE = 62  # 尼禄·克劳狄乌斯_3
+    SWITCH_PAGE = 95  # 未占用编号，素材缺失时前端回落兜底图标
     PARALLEL = 78  # 冲田总司_3
     LOOP = 23  # 莫德雷德（红装马尾）
     COMPOSITE = 115  # 谜之偶像X〔Alter〕（霓虹绿 + 眼镜）
@@ -207,6 +210,7 @@ class BuiltinActionType(StrEnumAutoDoc):
 
     OPEN_PAGE = "open_page"
     CLOSE_PAGE = "close_page"
+    SWITCH_PAGE = "switch_page"
 
     LOOP = "loop"
     COMPOSITE = "composite"  # 复合操作 需要拆分开开单独执行

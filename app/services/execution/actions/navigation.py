@@ -538,6 +538,12 @@ class NewPageAction(BaseAction[NewPageParams]):
             except Exception as e:
                 logger.warning(f"⚠️ bring_to_front() 失败: {e}，但页面已创建")
 
+            # 新页在 context.pages 中的位置：手动「新建页面」需要用它同步标签条
+            try:
+                new_page_index: int | None = list(browser_context.pages).index(new_page)
+            except (AttributeError, ValueError):
+                new_page_index = None
+
             # 如果提供了 URL，则导航到该 URL
             if url:
                 security_check = await URLSecurityChecker.check_url_security(url)
@@ -564,6 +570,7 @@ class NewPageAction(BaseAction[NewPageParams]):
                         page_created=True,
                         status=response.status if response else None,
                         page_count=page_count,
+                        page_index=new_page_index,
                     ),
                     execution_time=time.time() - start_time,
                     action_id=self.metadata.id,
@@ -575,7 +582,11 @@ class NewPageAction(BaseAction[NewPageParams]):
                 )
                 return ActionResult(
                     success=True,
-                    data=NewPageResult(page_created=True, page_count=page_count),
+                    data=NewPageResult(
+                        page_created=True,
+                        page_count=page_count,
+                        page_index=new_page_index,
+                    ),
                     execution_time=time.time() - start_time,
                     action_id=self.metadata.id,
                     action_name=self.metadata.name,

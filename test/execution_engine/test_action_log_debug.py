@@ -3,7 +3,11 @@
 对应 ``docs/rpa-workflow-调度外壳计划书.md`` §9.8：debug 是**用户级**开关
 （工作流 / 复合动作上的 ``log_debug``，或执行参数里的 ``log.debug``），
 不是服务端 env。任一级带 ``debug=True`` 时，``resolve_log_option`` 归一化为
-全量采集：入参 / 结果 / 变量全记、成功也记、payload 不截断。
+全量采集：入参 / 结果 / 变量全记、成功也记。
+
+payload 上限见 ``docs/长跑运行内存加固计划书.md`` §3.1：debug 不再把
+``max_payload_length`` 归零（那等于无上限），而是用独立配置
+``settings.action_log_debug_max_payload_length``。
 
 覆盖：
 - ``_normalize_debug`` 归一化（幂等 / 透传）；
@@ -55,8 +59,9 @@ class TestNormalizeDebug:
         assert option.record_result is True
         assert option.record_variables is True
         assert option.only_on_error is False
-        # 0 = 不截断，保证 traceback 等完整排障信息可查
-        assert option.max_payload_length == 0
+        # debug 用独立上限（不再是 0=不截断）：保留完整排障信息的同时控住体积
+        assert option.max_payload_length == settings.action_log_debug_max_payload_length
+        assert option.max_payload_length > 0
         # 保留期不单独管理，沿用原配置
         assert option.retention_days == 7
 
@@ -90,7 +95,7 @@ class TestResolveWithUserDebug:
         assert option.enabled is True
         assert option.record_variables is True
         assert option.only_on_error is False
-        assert option.max_payload_length == 0
+        assert option.max_payload_length == settings.action_log_debug_max_payload_length
 
     async def test_workflow_debug_none_falls_through(self):
         """未开启 debug 时行为不变：回落项目兜底。"""
@@ -145,7 +150,7 @@ class TestResolveWithUserDebug:
         assert option is not None
         assert option.enabled is True
         assert option.record_variables is True
-        assert option.max_payload_length == 0
+        assert option.max_payload_length == settings.action_log_debug_max_payload_length
 
     async def test_workflow_enabled_still_works_without_debug(self):
         """工作流开关（非 debug）行为不变：显式开 → 记录，字段级用兜底配置。"""
@@ -205,7 +210,10 @@ class TestActionLevelDebug:
         assert normalized.record_params is True
         assert normalized.record_variables is True
         assert normalized.only_on_error is False
-        assert normalized.max_payload_length == 0
+        assert (
+            normalized.max_payload_length
+            == settings.action_log_debug_max_payload_length
+        )
 
     async def test_action_without_debug(self, stub_action_crud):
         stub_action_crud(

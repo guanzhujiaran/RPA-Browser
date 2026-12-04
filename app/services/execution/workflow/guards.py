@@ -23,6 +23,7 @@ from app.models.database.workflow.models import (
 from app.services.execution.cancellation import cancellation_registry
 from app.services.execution.crud_service import workflow_run_crud_svr
 from app.services.execution.run_tasks import workflow_run_tasks
+from app.services.execution.workflow_progress import reap_finished_reporters
 from app.utils.time_util import now_local
 from app.models.common.exceptions.base_exception import BrowserNotStartedException
 from app.services.RPA_browser.session.live_service import live_service
@@ -199,6 +200,10 @@ async def reap_zombie_runs(grace_seconds: int | None = None) -> int:
         if grace_seconds is None
         else grace_seconds
     )
+    # 先清「已终态但仍在 workflow_run_reporters 里」的残留上报器：它不依赖 DB 扫描，
+    # 且必须在下面的「没有僵尸运行就直接返回」之前执行，否则正常运行结束后本任务
+    # 永远走不到清理分支（见 docs/长跑运行内存加固计划书.md §3.3）。
+    reap_finished_reporters()
     try:
         zombie_rows = await _collect_zombie_runs(grace)
         if not zombie_rows:
