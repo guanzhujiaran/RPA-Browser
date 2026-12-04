@@ -163,16 +163,21 @@ async def extract_appimage(exec_info: BrowserExecInfoModel) -> bool:
 async def ensure_appimage_extracted(exec_info: BrowserExecInfoModel) -> str:
     """返回可用于启动浏览器的可执行文件路径，必要时先解包 AppImage
 
-    - 当前环境能直接执行 AppImage（有 /dev/fuse + 挂载权限，含给了 FUSE 能力的
-      容器）：一律跑 AppImage 本体，不产生 `<xxx>.AppImage.squashfs-root`，
+    - 当前环境**真实探测**能直接执行 AppImage（/dev/fuse + 挂载权限，含给了 FUSE
+      能力的容器）：一律跑 AppImage 本体，不产生 `<xxx>.AppImage.squashfs-root`，
       历史遗留的解包目录也不再使用；
-    - 完全没有 FUSE（例如没挂 /dev/fuse 的容器）：首次真正使用时解包并复用产物；
-      解包失败则回落 AppImage 本体（日志已记录 ERROR）。
+    - 探测失败（没有 FUSE，或 mount(2) 被 AppArmor/seccomp 拦下）：首次真正使用时
+      解包并复用产物；解包失败则回落 AppImage 本体（日志已记录 ERROR）。
+
+    判定与 `BrowserExecInfoModel.exec_path` 共用同一个 `can_run_appimage_directly`，
+    且都传入具体 AppImage 路径（真实试挂 + 进程内缓存），避免两处结论不一致。
     """
-    if can_run_appimage_directly():
-        return exec_info.appimage_path
-    if not is_extracted_appimage(exec_info.appimage_path):
+    appimage_path = exec_info.appimage_path
+    if can_run_appimage_directly(appimage_path):
+        return appimage_path
+    if not is_extracted_appimage(appimage_path):
         await extract_appimage(exec_info)
+    # 解包失败时 extracted_exec_path 不存在 → 回落 AppImage 本体
     return exec_info.exec_path
 
 
@@ -299,8 +304,8 @@ async def install_one_executable(
     # 设置可执行权限
     os.chmod(exec_info.appimage_path, stat.S_IRWXU)
     logger.info(f"已设置可执行权限: {exec_info.appimage_path}")
-    # 新下载的镜像大概率马上要用：能 FUSE 挂载的环境直接就用 AppImage 本体，
-    # 只有完全没有 /dev/fuse 的环境才会在这里顺手解包；
+    # 新下载的镜像大概率马上要用：真实探测到能 FUSE 挂载的环境直接就用 AppImage 本体，
+    # 探测失败（没有 /dev/fuse，或 mount(2) 被 AppArmor/seccomp 拦下）才在这里顺手解包；
     # 失败只记录 ERROR，不阻塞服务启动（运行时回落 AppImage）
     await ensure_appimage_extracted(exec_info)
 
