@@ -113,6 +113,21 @@ def register_background_tasks():
         coalesce=True,
     )
 
+    # 浏览器 profile 磁盘缓存清扫 - 每 browser_profile_cache_sweep_interval 秒执行一次
+    # （默认 3600s，<=0 关闭）。单个 profile 的 Default/Cache 实测能涨到 1.4 GB，
+    # 这里按「闲置」口径清理可丢弃缓存，登录态不动。
+    # 见 docs/浏览器profile磁盘占用优化计划书.md §3.3
+    if settings.browser_profile_cache_sweep_interval > 0:
+        scheduler_manager_ist.add_interval_job(
+            func=BackgroundTasks.purge_idle_profile_cache,
+            seconds=settings.browser_profile_cache_sweep_interval,
+            id="purge_idle_profile_cache",
+            name="浏览器profile缓存清扫",
+            misfire_grace_time=None,
+            max_instances=1,
+            coalesce=True,
+        )
+
     # 长跑内存回收 - 每 workflow_memory_trim_interval 秒执行一次（默认 300s）
     # 长循环跑十几小时，堆高水位不会自己降：仅在 RSS 超过阈值时 gc.collect()
     # 并把空闲页归还给 OS（0 = 关闭该任务）。见 docs/长跑运行内存加固计划书.md §3.4

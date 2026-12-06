@@ -13,8 +13,11 @@ from app.utils.http.proxy_utils import (
     resolve_browser_proxy_bypass,
     resolve_browser_proxy_server,
 )
-from app.config import CONF
+from app.config import CONF, settings
 from app.services.RPA_browser.session.page_health import attach_crash_watcher
+from app.services.RPA_browser.session.profile_storage_service import (
+    ProfileStorageService,
+)
 from botright.botright import Botright
 from loguru import logger
 from scripts.initd.install_ungoogled_chromium import ensure_appimage_extracted
@@ -82,6 +85,9 @@ class BaseUndetectedPlaywright:
                 f"，绕过: {fingerprint_params.proxy_bypass or '无'}"
             )
             self.default_args.extend(fingerprint_params.fp_2_args_list())
+        # 磁盘缓存上限：不设上限时长跑会话的 Default/Cache 会一路涨到 GB 级
+        # （见 docs/浏览器profile磁盘占用优化计划书.md §3.1）。
+        self.default_args.extend(self._disk_cache_args())
         # 真实版本是权威键（决定启动哪个 AppImage）；UA 只用于兼容没回填真实版本的历史行
         browser_exec_info = await browser_exec_info_helper.get_exec_info(
             real_version=fingerprint_params.fingerprint_real_version,
@@ -128,3 +134,20 @@ class BaseUndetectedPlaywright:
                 await browser.close()
             with suppress(Exception):
                 await botright_instance.close()
+            # 浏览器已退出：异步清掉该 profile 的 HTTP 缓存（保留 Code Cache / 登录态）。
+            # 不阻塞关闭链路，也不影响「缓存清理失败 → 会话回收照样成功」的语义。
+            ProfileStorageService.schedule_close_purge(self._user_data_dir)
+
+    @staticmethod
+    def _disk_cache_args() -> list[str]:
+        """Chromium 磁盘缓存上限启动参数（0 = 不下发，退回浏览器默认值）。"""
+        args: list[str] = []
+        if settings.browser_disk_cache_size_mb > 0:
+            args.append(
+                f"--disk-cache-size={settings.browser_disk_cache_size_mb * 1024 * 1024}"
+            )
+        if settings.browser_media_cache_size_mb > 0:
+            args.append(
+                f"--media-cache-size={settings.browser_media_cache_size_mb * 1024 * 1024}"
+            )
+        return args

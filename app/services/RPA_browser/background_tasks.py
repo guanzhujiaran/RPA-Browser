@@ -1,8 +1,11 @@
 """后台任务服务 - 处理浏览器操作的异步后台任务"""
 
 from app.services.RPA_browser.session.live_service import live_service
+from app.services.RPA_browser.session.profile_storage_service import (
+    ProfileStorageService,
+)
 from loguru import logger
-from app.config import settings, ConfigRunningModeEnum
+from app.config import settings, ConfigRunningModeEnum, CONF
 
 
 class BackgroundTasks:
@@ -38,6 +41,38 @@ class BackgroundTasks:
         ):
             # 1. 会话状态检查（包含状态机评估和自动清理）
             await live_service._check_session_cleanup()
+
+    @staticmethod
+    async def purge_idle_profile_cache():
+        """闲置浏览器 profile 的磁盘缓存清扫。
+
+        间隔由 `browser_profile_cache_sweep_interval` 控制（默认 3600s，<=0 关闭该任务），
+        阈值见 `browser_profile_cache_idle_seconds`（默认 1800s）。
+        背景与验收见 docs/浏览器profile磁盘占用优化计划书.md §3.3：
+
+        - 只清「可丢弃缓存」（HTTP 缓存 / Code Cache / GPU 着色器缓存 / 指标文件），
+          Cookies / Local Storage / IndexedDB / Service Worker 等登录态一律不动；
+        - 正在被 Chromium 进程占用（`--user-data-dir` 命中）以及活跃会话表里的 profile
+          必须跳过，避免清到正在跑的会话；
+        - 最近活动未超过阈值的「热」profile 跳过：Code Cache 决定 JS 起页速度，
+          热 profile 清了只会变慢，收益远小于代价。
+        """
+        if settings.browser_profile_cache_sweep_interval <= 0:
+            return
+
+        summary = await ProfileStorageService.sweep_idle_profiles_async(
+            CONF.Path.user_data_dir,
+            idle_seconds=settings.browser_profile_cache_idle_seconds,
+            in_use_dirs=live_service.active_user_data_dirs(),
+            include_code_cache=True,
+        )
+        if summary.purged_profiles:
+            logger.info(
+                f"🧹 profile 缓存清扫：扫描 {summary.scanned_profiles} 个，"
+                f"清理 {len(summary.purged_profiles)} 个，"
+                f"释放 {summary.freed_bytes / 1024 / 1024:.1f} MB"
+                f"（跳过使用中 {summary.skipped_in_use} / 未闲置 {summary.skipped_fresh}）"
+            )
 
     @staticmethod
     async def reap_idle_viewers():

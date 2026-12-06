@@ -815,6 +815,26 @@ class LiveService:
                 return str(user_data_dir)
         return os.path.join(str(CONF.Path.user_data_dir), str(mid), str(browser_id))
 
+    def active_user_data_dirs(self) -> frozenset[str]:
+        """当前活跃会话占用的 profile 目录（realpath）。
+
+        供「闲置 profile 磁盘清扫」跳过正在使用的浏览器：entry 损坏时按约定路径回退，
+        宁可少清一个也不能清到在跑的会话（缓存目录被删会让页面加载报错）。
+        """
+        dirs: set[str] = set()
+        for entry in list(self._browser_sessions.values()):
+            try:
+                dirs.add(
+                    os.path.realpath(
+                        self._resolve_user_data_dir(
+                            entry.mid, entry.browser_id, entry
+                        )
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - 单个损坏 entry 不中断整轮扫描
+                logger.debug(f"解析会话 user_data_dir 失败（跳过）: {exc}")
+        return frozenset(dirs)
+
     async def _release_locked(
         self, mid: int, browser_id: int, session_key: str, lock: asyncio.Lock
     ) -> None:

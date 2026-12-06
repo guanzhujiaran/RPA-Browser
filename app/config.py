@@ -295,6 +295,23 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # state=terminating 连续回收失败的重试上限；达到后直接强制清理（不再等下一轮）。
     browser_session_terminate_max_retries: int = 3
 
+    # ── 浏览器 profile 磁盘占用治理（docs/浏览器profile磁盘占用优化计划书.md）──
+    # HTTP / 媒体磁盘缓存上限（MB，0 = 不下发对应启动参数）。
+    # Chromium 不设上限时会随磁盘容量放大：长跑会话实测单 profile 的
+    # `Default/Cache` 涨到 1.4 GB（14.7 万个小文件），必须显式限流。
+    # 关闭即清缓存（见下方 purge_on_close），这两个上限只需要覆盖**单次会话**的峰值；
+    # 多回源几次可以接受，所以按「能少占就少占」取值：
+    # 128 MB ≈ 8~10 个页面加载的静态资源，媒体缓存（音视频分段）RPA 基本不依赖，压到 32 MB。
+    # 设 0 = 不下发该开关，回落 Chromium 默认（不推荐）。
+    browser_disk_cache_size_mb: int = 128
+    browser_media_cache_size_mb: int = 32
+    # 会话关闭后清该 profile 的 HTTP 缓存（保留 Code Cache 与登录态，见计划书 §3.2）
+    browser_profile_cache_purge_on_close: bool = True
+    # 闲置 profile 缓存清扫间隔（秒，<=0 关闭该后台任务）
+    browser_profile_cache_sweep_interval: int = 3600
+    # profile 最近活动超过该秒数才算「闲置」，才允许连 Code Cache / GPU 缓存一起清
+    browser_profile_cache_idle_seconds: int = 1800
+
     # ── 会话状态 SSE 推送（详见 docs/rpa-会话状态SSE推送计划书.md）──
     # 状态变更即时推送，替代前端 20s 生命周期轮询；
     # 心跳必须小于网关空闲超时（be-gateway ProxyEndPort.js: 180s）。
