@@ -9,9 +9,12 @@ Base Action - 操作基类 (简化 OOP 设计)
 """
 
 from bili_common.models import StrEnumAutoDoc
+from loguru import logger
 from sqlmodel import SQLModel
 from typing import TypeVar
 from typing import Generic
+import asyncio
+import time
 import types
 from app.models.execution.action_params import (
     BuiltinActionName,
@@ -22,6 +25,7 @@ from app.models.execution.action_params import (
 import contextlib
 from typing import Type
 from app.models.execution.action_params import ActionMetadata
+from app.services.execution.click_guard import wait_bounded
 from botright.playwright_mock import Page
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -147,6 +151,14 @@ class BaseAction(ABC, Generic[ParamsT]):
     exec_meta: Dict[str, Any] = field(default_factory=dict)
     _logs: List[str] = field(default_factory=list, repr=False)
     _phase: ExecutionPhase = field(default=ExecutionPhase.VALIDATION, repr=False)
+    #: 实际耗时告警倍率：execute 的**墙钟总耗时**超过 ``params.timeout × 该倍率``
+    #: 时记一条 WARNING（``action_slow``），把「配置 5s 实际跑 100s」这类问题
+    #: 变成日志里能直接检索到的告警。<=0 关闭该告警。
+    slow_factor: float = 1.5
+    #: 是否给该动作套「墙钟上限」（``params.timeout × slow_factor + 1s``）。
+    #: 控制流 / 复合动作必须关掉：它们的 timeout 只是子步骤默认值，
+    #: 套上限会把正常的长循环掐死（见 ``_wall_clock_limit``）。
+    guard_wall_clock: bool = True
 
     def _merge_output_vars(self, action_result: ActionResult) -> None:
         """
@@ -319,8 +331,19 @@ class BaseAction(ABC, Generic[ParamsT]):
 
     async def execute(self) -> ActionResult:
         """执行动作"""
+        started_at = time.monotonic()
+        limit = self._wall_clock_limit()
         try:
-            action_result = await self._execute()
+            if limit is None:
+                action_result = await self._execute()
+            else:
+                task = asyncio.ensure_future(self._execute())
+                if await wait_bounded(task, limit):
+                    action_result = await task
+                else:
+                    action_result = await self._wall_clock_timeout_result(
+                        limit, time.monotonic() - started_at
+                    )
         except Exception as e:
             action_result = ActionResult(
                 success=False,
@@ -328,12 +351,111 @@ class BaseAction(ABC, Generic[ParamsT]):
                 action_id=self.action_id,
                 action_name=self.action_name,
             )
+        self._annotate_timing(action_result, elapsed=time.monotonic() - started_at)
         self._annotate_error_context(action_result)
         self._merge_output_vars(action_result)
         action_result.variables = {
             k: v for k, v in self.variables.items() if not callable(v)
         }
         return action_result
+
+    def _wall_clock_limit(self) -> float | None:
+        """单动作墙钟上限（秒）；``None`` 表示不设上限。
+
+        为什么需要它：Playwright 的 ``timeout`` 由驱动侧计时，但**渲染进程冻结时
+        可能根本不生效**——线上实测配置 5s 的 click 空转 104s、配置 30s 的导航
+        静默挂死 4 分钟（零日志）。护栏只包住 click / wait_for_response 不够，
+        必须给每个原子动作一个「无论如何都会收口」的硬上限。
+
+        - 上限 = ``params.timeout × slow_factor``（默认 1.5）+ 1s 宽限；
+        - ``params.timeout`` 为 0 / 缺失 → 不设上限（沿用动作自己的语义）；
+        - ``guard_wall_clock=False`` 的动作（loop / if_else / parallel / composite）
+          不受限：它们的 ``timeout`` 是「子步骤默认值」，不是整体运行时长，
+          套上限会把正常的长循环直接掐死。
+        """
+        if not self.guard_wall_clock:
+            return None
+        timeout_ms = getattr(self.params, "timeout", None)
+        factor = float(self.slow_factor or 0.0)
+        if not isinstance(timeout_ms, (int, float)) or timeout_ms <= 0 or factor <= 0:
+            return None
+        return timeout_ms / 1000.0 * factor + 1.0
+
+    async def _wall_clock_timeout_result(
+        self, limit: float, elapsed: float
+    ) -> ActionResult:
+        """动作超出墙钟上限时的结果（尽量带上「页面是否产帧」的判断）。
+
+        探测本身有上限（见 ``probe_frame_progress``），所以这段兜底不会二次挂死。
+        """
+        page = getattr(self, "page", None)
+        logs: list[str] = []
+        stalled_note = ""
+        if page is not None:
+            from app.services.RPA_browser.session.page_health import (
+                probe_frame_progress,
+            )
+
+            progress = await probe_frame_progress(page)
+            logs.append(f"帧探测：{progress.describe()}")
+            if progress.renderer_frozen:
+                stalled_note = f"；page_frame_stalled（{progress.describe()}）"
+        action_id = getattr(self.action_id, "value", self.action_id)
+        error = (
+            f"action_timeout: 动作 {action_id} 实际耗时 {elapsed:.2f}s，"
+            f"超过墙钟上限 {limit:.2f}s（配置 timeout × {self.slow_factor:.2f} + 1s 宽限）"
+            f"{stalled_note}；Playwright 自身 timeout 未生效，页面/网络疑似冻结"
+        )
+        logger.warning(f"[ActionTiming] {error}")
+        return ActionResult(
+            success=False,
+            error=error,
+            logs=logs,
+            execution_time=elapsed,
+            action_id=self.metadata.id,
+            action_name=self.metadata.name,
+        )
+
+    def _annotate_timing(self, action_result: ActionResult, *, elapsed: float) -> None:
+        """按「配置 timeout」校验**实际墙钟耗时**，超预算即记告警。
+
+        为什么放在统一出口：
+
+        - 动作自己上报的 ``execution_time`` 常常只覆盖其中一段（如 click 只算点击、
+          不含定位等待 / 退避），DB 统计会系统性地低估真实成本；这里用 execute 的
+          总墙钟时间兜底（取较大值），保证 ``actionlogrecord`` 的统计口径一致；
+        - 「配置 timeout=5000ms、实际跑 104s」这类问题以前只能靠人肉对日志发现，
+          这里按 ``timeout × slow_factor`` 直接产出 ``action_slow`` WARNING；
+          若失败原因里已带 ``page_frame_stalled``（页面未产帧）则一并标注，
+          让「页面没渲染」与「页面慢」在日志里可区分。
+        """
+        action_result.execution_time = max(action_result.execution_time, elapsed)
+
+        timeout_ms = getattr(self.params, "timeout", None)
+        if not isinstance(timeout_ms, (int, float)) or timeout_ms <= 0:
+            return
+        factor = float(self.slow_factor or 0.0)
+        if factor <= 0:
+            return
+        budget_seconds = timeout_ms / 1000.0 * factor
+        if elapsed <= budget_seconds:
+            return
+
+        error_text = action_result.error or ""
+        stalled_note = (
+            ""
+            if "page_frame_stalled" in error_text
+            else "（未判定页面是否产帧，可按需加 frame_stall_policy 探针）"
+        )
+        action_id = getattr(action_result.action_id, "value", action_result.action_id)
+        name = getattr(action_result.action_name, "value", action_result.action_name)
+        message = (
+            f"[ActionTiming] action_slow{stalled_note}: {name}({action_id}) "
+            f"实际耗时 {elapsed:.2f}s，超过 timeout={timeout_ms:.0f}ms × "
+            f"{factor:.2f} = {budget_seconds:.2f}s 的预算"
+        )
+        logger.warning(message)
+        action_result.logs.append(message)
 
     def _annotate_error_context(self, action_result: ActionResult) -> None:
         """给失败结果统一补「动作名(动作ID)」上下文前缀。

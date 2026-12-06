@@ -82,6 +82,54 @@ class LocatorPickEnum(StrEnumAutoDoc):
     """不做收窄：交给动作按整批处理（读取类动作的默认值）"""
 
 
+class ElementFailureKindEnum(StrEnumAutoDoc):
+    """元素级失败的**可诊断分类**（站点无关）
+
+    用于把 Playwright 抛出的各种「元素本来就不存在 / 不可操作」错误翻译成稳定标签，
+    让动作日志与 ``on_error`` 分支能按类型区分，而不是笼统的「执行异常」。
+    这里只做分类，不做任何业务判断。
+    """
+
+    NOT_FOUND = "not_found"
+    """所有候选定位器都没命中元素"""
+
+    NOT_VISIBLE = "not_visible"
+    """元素在 DOM 里但不可见（display:none / 零尺寸 / visibility:hidden）"""
+
+    DISABLED = "disabled"
+    """元素存在但被禁用（disabled / aria-disabled）"""
+
+    DETACHED = "detached"
+    """元素已从 DOM 卸载（页面重渲染 / 列表刷新）"""
+
+    OUTSIDE_VIEWPORT = "outside_viewport"
+    """元素在视口之外且无法滚动进视口"""
+
+    OBSCURED = "obscured"
+    """元素被其它元素遮挡，命中测试落到别的节点上"""
+
+    UNKNOWN = "unknown"
+    """无法归类的失败"""
+
+
+class FrameStallPolicyEnum(StrEnumAutoDoc):
+    """点击迟迟不返回、且确认「页面未产帧」时的收口策略（站点无关）
+
+    背景：Playwright 的 actionability 轮询依赖渲染线程的 requestAnimationFrame，
+    有头 Chromium 跑在 Xvfb / 页面被遮挡时 rAF 可能完全不触发，配置 timeout=5000ms
+    的 click 会空转上百秒。本枚举决定「探测到未产帧」之后怎么办。
+    """
+
+    FORCE = "force"
+    """跳过 actionability（不依赖 rAF）再点一次，并记 WARNING ``page_frame_stalled``"""
+
+    FAIL = "fail"
+    """立即判失败，错误信息带 ``page_frame_stalled``，交给 on_error 接管"""
+
+    IGNORE = "ignore"
+    """不做帧探测，只受墙钟上限约束（保持旧行为）"""
+
+
 class WaitMatchEnum(StrEnumAutoDoc):
     """等待动作的多元素匹配范围
 

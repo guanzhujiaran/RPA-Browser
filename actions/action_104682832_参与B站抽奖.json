@@ -679,7 +679,8 @@
         "name": "预约抽奖 {{rs_item.reserve_sid}}",
         "loop_source": "variable",
         "loop_item_var": "rs_item",
-        "loop_items_var": "reserve_data.items"
+        "loop_items_var": "reserve_data.items",
+        "iteration_wait_seconds": "{{loop_iteration_wait_seconds}}"
       },
       "action_id": "loop",
       "action_type": "loop",
@@ -984,9 +985,9 @@
                     "trigger_locator": {
                       "value": ".bili-dyn-share-publishing__action"
                     },
-                    "trigger_timeout": 30000,
+                    "trigger_timeout": 3000,
                     "timeout": 8000,
-                    "trigger_retries": 2,
+                    "trigger_retries": 1,
                     "trigger_retry_interval": 2000
                   },
                   "action_id": "wait_for_response",
@@ -1223,7 +1224,8 @@
         "name": "官方转发抽奖 {{off_item.dynId}}",
         "loop_source": "variable",
         "loop_item_var": "off_item",
-        "loop_items_var": "official_data.items"
+        "loop_items_var": "official_data.items",
+        "iteration_wait_seconds": "{{loop_iteration_wait_seconds}}"
       },
       "action_id": "loop",
       "action_type": "loop",
@@ -1704,9 +1706,9 @@
                                       "trigger_locator": {
                                         "value": ".bili-dyn-share-publishing__action"
                                       },
-                                      "trigger_timeout": 30000,
+                                      "trigger_timeout": 3000,
                                       "timeout": 8000,
-                                      "trigger_retries": 2,
+                                      "trigger_retries": 1,
                                       "trigger_retry_interval": 2000
                                     },
                                     "action_id": "wait_for_response",
@@ -2481,9 +2483,9 @@
                           "trigger_locator": {
                             "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
                           },
-                          "trigger_timeout": 30000,
+                          "trigger_timeout": 3000,
                           "timeout": 8000,
-                          "trigger_retries": 2,
+                          "trigger_retries": 1,
                           "trigger_retry_interval": 2000
                         },
                         "action_id": "wait_for_response",
@@ -2632,9 +2634,9 @@
                                 "trigger_locator": {
                                   "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
                                 },
-                                "trigger_timeout": 20000,
+                                "trigger_timeout": 3000,
                                 "timeout": 8000,
-                                "trigger_retries": 2,
+                                "trigger_retries": 1,
                                 "trigger_retry_interval": 1500
                               },
                               "action_id": "wait_for_response",
@@ -2799,9 +2801,9 @@
                                       "trigger_locator": {
                                         "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
                                       },
-                                      "trigger_timeout": 30000,
+                                      "trigger_timeout": 3000,
                                       "timeout": 8000,
-                                      "trigger_retries": 2,
+                                      "trigger_retries": 1,
                                       "trigger_retry_interval": 1500
                                     },
                                     "action_id": "wait_for_response",
@@ -3120,9 +3122,9 @@
                                 "trigger_locator": {
                                   "value": ".bili-dyn-share-publishing__action"
                                 },
-                                "trigger_timeout": 30000,
+                                "trigger_timeout": 3000,
                                 "timeout": 8000,
-                                "trigger_retries": 2,
+                                "trigger_retries": 1,
                                 "trigger_retry_interval": 2000
                               },
                               "action_id": "wait_for_response",
@@ -3458,6 +3460,8 @@
         "loop_source": "variable",
         "loop_item_var": "oth_item",
         "loop_items_var": "others_data.items",
+        "iteration_wait_seconds": "{{loop_iteration_wait_seconds}}",
+        "max_duration_seconds": 3600,
         "break_condition": {
           "logic": "AND",
           "condition": {
@@ -3576,6 +3580,13 @@
       "default": false,
       "required": false,
       "description": "只参与大奖的第三方抽奖：开启后该类取数仅返回 LLM 判定为大奖的记录；默认关闭 = 参与该类全部有效抽奖"
+    },
+    {
+      "name": "loop_iteration_wait_seconds",
+      "type": "number",
+      "default": 15,
+      "required": false,
+      "description": "抽奖循环每轮结束后的冷却秒数（成功与失败都等待，用于控制节奏、降低风控）；在工作流变量里改这一项即可调节奏，0=不等待。动作的循环参数通过 {{loop_iteration_wait_seconds}} 引用它"
     }
   ],
   "output_vars": [],

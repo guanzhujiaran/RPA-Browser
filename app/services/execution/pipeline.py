@@ -141,6 +141,41 @@ class AtomicStep(StepNode):
         )
 
 
+def _coerce_seconds(raw: Any) -> float | None:
+    """把「秒数」文本转成非负 float；无法识别返回 None。
+
+    接受 ``"5"`` / ``"5.0"`` / ``" 5 "`` / ``""``(→None) / ``"{{x}}"``(→None)。
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        return value if value >= 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def _parse_iteration_wait(raw: Any) -> tuple[float, str]:
+    """把 ``iteration_wait_seconds`` 解析成 ``(字面秒数, 模板表达式)``。
+
+    动作 JSON 里既可以写数字（简单场景），也可以写 ``{{工作流变量}}``：
+    后者在**运行时**按当前作用域解析，用户在工作流设置里改变量即可调节节奏，
+    不用改动作本身（这是「业务节奏属于工作流配置」的落点）。
+    """
+    if isinstance(raw, str) and "{{" in raw:
+        return 0.0, raw.strip()
+    seconds = _coerce_seconds(raw)
+    return (seconds or 0.0), ""
+
+
 @dataclass
 class LoopStep(StepNode):
     """循环步骤 — 重复执行子管道。
@@ -175,6 +210,10 @@ class LoopStep(StepNode):
     continue_condition: ConditionRule | None = None
     # 每轮结束后的固定间隔（秒，0=不等待）。成功/失败都等，语义类似 finally。
     iteration_wait_seconds: float = 0.0
+    #: 每轮冷却的**模板表达式**（如 ``{{loop_iteration_wait_seconds}}``）。
+    #: 动作 JSON 里写成字符串模板时填这里：运行时从**工作流变量**取值，
+    #: 用户在工作流设置里改变量即可调节奏，不用改动作本身（见 LoopParams 说明）。
+    iteration_wait_template: str = ""
     #: 通用护栏（`LoopParams.max_iterations` / `max_duration_seconds`，0=不限制）：
     #: 只数轮次与墙钟时长，不含任何站点/业务判断，见 loop_guard 模块说明。
     max_iterations: int = 0
@@ -202,6 +241,39 @@ class LoopStep(StepNode):
     def display_name(self, scope: Scope) -> str:
         """顶层步骤的显示名：解析后的循环名称（无名称时仍是 action_id）。"""
         return self._resolve_loop_name(scope)
+
+    @property
+    def has_iteration_wait_config(self) -> bool:
+        """循环是否**显式配置**了每轮冷却（数字或模板）。
+
+        这个判定在构建期就要用（决定是否把循环体尾部固定 wait 随机放大），
+        所以模板也算「已配置」——否则用户配了模板反而会叠加 10~30s 随机冷却。
+        """
+        return bool(self.iteration_wait_template) or self.iteration_wait_seconds > 0
+
+    def resolve_iteration_wait(self, scope: Scope) -> float:
+        """解析本轮的固定冷却秒数（支持 ``{{变量}}`` 由工作流变量赋值）。
+
+        优先级：模板解析出的数字 → 动作里写的数字 → 服务端默认值。
+        模板变量缺失 / 非数字时不报错（冷却不是业务必需），只回落默认值，
+        避免因为一个节奏参数让整条工作流失败。
+        """
+        if self.iteration_wait_template:
+            raw: Any = None
+            try:
+                raw = scope.resolve_text(self.iteration_wait_template).strip()
+            except Exception as exc:  # noqa: BLE001 - 节奏参数解析失败不影响执行
+                logger.warning(f"循环冷却模板解析失败，回落默认值: {exc}")
+            seconds = _coerce_seconds(raw)
+            if seconds is not None:
+                return seconds
+            fallback = max(0.0, float(self.iteration_wait_seconds or 0.0))
+            if fallback > 0:
+                return fallback
+            return max(
+                0.0, float(settings.workflow_loop_default_iteration_wait_seconds or 0.0)
+            )
+        return max(0.0, float(self.iteration_wait_seconds or 0.0))
 
     def _eval_condition(self, rule: ConditionRule | None, scope: Scope) -> bool:
         """安全评估 break/continue 条件（异常视为不命中，不打断循环）。"""
@@ -559,22 +631,27 @@ class LoopStep(StepNode):
                 scope, executor, self.body, ir, results
             )
         if keep_going:
-            await self._wait_iteration_gap()
+            await self._wait_iteration_gap(scope)
             # 本轮因失败提前中断时，循环体末尾的「固定等待」会被跳过。
             # 为保证每条数据之间仍有节奏（降风控），这里补上同样的冷却；
-            # 若已配置 iteration_wait_seconds，则以它为准，避免重复等待。
+            # 若已配置 iteration_wait_seconds（数字或模板），则以它为准，避免重复等待。
             if (
                 len(ir) < len(self.body.steps)
-                and self.iteration_wait_seconds <= 0
+                and not self.has_iteration_wait_config
                 and self._trailing_wait_seconds() > 0
             ):
                 await asyncio.sleep(self._trailing_wait_seconds())
         return keep_going
 
-    async def _wait_iteration_gap(self) -> None:
-        """每轮结束后的固定等待：成功与失败都执行，用于控制整批节奏、降低风控。"""
-        if self.iteration_wait_seconds > 0:
-            await asyncio.sleep(self.iteration_wait_seconds)
+    async def _wait_iteration_gap(self, scope: Scope) -> None:
+        """每轮结束后的固定等待：成功与失败都执行，用于控制整批节奏、降低风控。
+
+        秒数在运行时解析，因此可以在**工作流变量**里调整（``{{变量}}`` 模板），
+        不必改动作 JSON。
+        """
+        seconds = self.resolve_iteration_wait(scope)
+        if seconds > 0:
+            await asyncio.sleep(seconds)
 
     def _randomize_trailing_wait(self, pipeline: Pipeline) -> float:
         """把循环体末尾「无定位器的固定等待」改写为 10~30 秒随机值。
@@ -585,7 +662,7 @@ class LoopStep(StepNode):
 
         改写后，`wait` 动作的日志里能看到实际等待时长，行为可追溯。
         """
-        if self.iteration_wait_seconds > 0:
+        if self.has_iteration_wait_config:
             return 0.0
         # 只对「遍历数据列表」的循环做随机冷却；
         # fixed_count 常被用作轮询等待（如最多 35 次检查登录），把每轮 1s 放大到
@@ -1100,6 +1177,13 @@ class PipelineBuilder:
                     else continue_raw
                 )
 
+                # 每轮冷却：可以写数字，也可以写 {{工作流变量}} 模板（运行时解析）
+                _iteration_wait_literal, _iteration_wait_template = (
+                    _parse_iteration_wait(
+                        PipelineBuilder._get_param(s, "iteration_wait_seconds")
+                    )
+                )
+
                 # 确定迭代次数
                 if loop_source == "fixed_count":
                     count = count or 1
@@ -1134,9 +1218,8 @@ class PipelineBuilder:
                         param_mapping=param_mapping,
                         break_condition=break_condition,
                         continue_condition=continue_condition,
-                        iteration_wait_seconds=float(
-                            PipelineBuilder._get_param(s, "iteration_wait_seconds") or 0
-                        ),
+                        iteration_wait_seconds=_iteration_wait_literal,
+                        iteration_wait_template=_iteration_wait_template,
                         # 通用护栏：参数留空（None）时回落服务端默认值（0=不限制）
                         max_iterations=int(
                             PipelineBuilder._get_param(s, "max_iterations") or 0

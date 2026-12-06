@@ -504,6 +504,10 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # 按循环步骤自身的 on_error 策略决定「容忍继续」还是「判失败」。
     workflow_loop_default_max_iterations: int = 0
     workflow_loop_default_max_duration_seconds: float = 0.0
+    # 每轮循环冷却的兜底秒数：动作里 `iteration_wait_seconds` 写成 {{变量}} 模板、
+    # 而工作流没给该变量赋值（或值非法）时回落到这里。0 = 不额外等待
+    # （此时循环体尾部自己写的固定 wait 仍照常生效）。
+    workflow_loop_default_iteration_wait_seconds: float = 0.0
 
     # ── 长跑内存归还（见 docs/长跑运行内存加固计划书.md §3.4）──
     # 每次 run 收口后都会 gc.collect() + malloc_trim；这里的低频任务只在

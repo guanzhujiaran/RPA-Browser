@@ -14,24 +14,51 @@ import re
 import time
 
 from loguru import logger
+from playwright._impl._errors import Error as PlaywrightError
 from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 
 from app.models.database.workflow.models import BuiltinActionType
 from app.models.execution.action_params import WaitForResponseParams, WaitForResponseResult
-from app.models.execution.enums import LocatorPickEnum, UrlPatternTypeEnum
+from app.models.execution.enums import (
+    ElementFailureKindEnum,
+    LocatorPickEnum,
+    UrlPatternTypeEnum,
+)
 from app.services.execution.actions.base import (
     ActionResult,
     BaseAction,
     register_action_class,
 )
+from app.services.execution.click_guard import (
+    ClickGuardConfig,
+    ClickOptions,
+    ClickTimeoutError,
+    PageFrameStalledError,
+    guarded_click,
+    resolve_budget_seconds,
+    wait_bounded,
+)
 from app.services.execution.locator import (
+    ActionabilityCheck,
+    LocatorNotActionableError,
     LocatorNotFoundError,
+    classify_element_failure,
     describe_spec,
     resolve_target,
 )
 
 #: 响应体输出上限：再长对下游（if_else / llm / print）没有意义，还会撑大日志与变量池
 _MAX_BODY_CHARS = 20000
+
+#: 读取响应体的上限（秒）：状态码与 URL 已经够判定，正文读不到不该拖住动作
+_BODY_READ_TIMEOUT_SECONDS: float = 5.0
+
+#: 触发点击的重试硬上限。
+#:
+#: 重试的目的是覆盖「点击被页面静默吞掉（没发请求）」的偶发情况；超过 1 次基本
+#: 说明元素状态不对，多试只会把一次失败拖成几十秒的空转（历史实测：3 次触发
+#: × 30s 超时 ≈ 120s/次失败）。
+_MAX_TRIGGER_RETRIES = 1
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -79,6 +106,12 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
     action_type: BuiltinActionType = BuiltinActionType.WAIT_FOR_RESPONSE
     params: WaitForResponseParams
 
+    # 本动作的时长结构是「触发解析 + 触发点击 + 等响应（+1 次重试）」，各段都已
+    # 有明确上限（trigger_timeout / 1.5× / params.timeout），而 ``params.timeout``
+    # 只是「等响应」那一段的时长。套用统一的 params.timeout×1.5 上限会把正常
+    # 的重试路径误杀，所以这里关掉通用上限，交给内部预算收口。
+    guard_wall_clock: bool = False
+
     async def _execute(self) -> ActionResult[WaitForResponseResult]:
         start_time = time.time()
 
@@ -116,12 +149,28 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
 
         trigger = params.trigger_locator
         trigger_desc = describe_spec(trigger) if trigger is not None else "<无>"
-        # 区分「点击触发失败」与「响应等不到」：两者都是 PlaywrightTimeoutError，
+        # 区分「点击触发失败」与「响应等不到」：两者都长成超时，
         # 但排障方向完全不同（元素不可点 vs 请求没回来），必须给出不同错误信息。
         #
         # 重试口径：只有「点击已完成、但等不到响应」才重试（说明请求没发出去），
-        # 点击本身失败（元素不可点 / 不可命中）不重试——重试也只会再次失败。
-        max_attempts = params.trigger_retries + 1 if trigger is not None else 1
+        # 点击本身失败（元素不存在 / 不可见 / 不可点 / 未产帧）不重试——重试也只会
+        # 再次失败，而且每多一次就是几十秒空转。重试次数硬上限 1 次。
+        max_attempts = (
+            min(params.trigger_retries, _MAX_TRIGGER_RETRIES) + 1
+            if trigger is not None
+            else 1
+        )
+        if trigger is not None and params.trigger_retries > _MAX_TRIGGER_RETRIES:
+            logger.warning(
+                f"[WaitForResponseAction] trigger_retries={params.trigger_retries} 超过上限 "
+                f"{_MAX_TRIGGER_RETRIES}，按 {_MAX_TRIGGER_RETRIES} 次执行"
+            )
+        trigger_guard = ClickGuardConfig(
+            timeout_ms=float(params.trigger_timeout),
+            wall_time_factor=float(params.trigger_wall_time_factor),
+            stall_policy=params.trigger_frame_stall_policy,
+        )
+        trigger_options = ClickOptions(force=False)
         response = None
 
         for attempt in range(1, max_attempts + 1):
@@ -130,51 +179,133 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                 # 关键点：**先注册监听，再触发**。Playwright 只捕获「注册之后到达」的响应，
                 # 若把点击放在上一个步骤里，click 自身耗时（实测 2~3s）足以吞掉响应，
                 # 本步骤再注册就只会等满 timeout。
-                async with self.page.expect_response(
-                    _matches, timeout=params.timeout
-                ) as response_info:
+                #
+                # 这里刻意**不用 ``async with``**：``AsyncEventContextManager.__aexit__``
+                # 在「没有异常退出」（也就是我们拿到判失败结论后直接 return）时会
+                # ``await event.value``——提前 return 也会被拖满整个 ``params.timeout``，
+                # 历史实测「678 次失败均值 120s」主要就来自这里：失败已经判定了，
+                # 却还陪着等一个永远不会来的响应。这里显式取事件句柄，失败时 cancel。
+                ctx = self.page.expect_response(_matches, timeout=params.timeout)
+                event = await ctx.__aenter__()
+                try:
                     if trigger is not None:
                         try:
-                            target = await resolve_target(
-                                self.page,
-                                trigger,
-                                None,
-                                timeout_ms=params.trigger_timeout,
-                                default_pick=LocatorPickEnum.STRICT,
+                            # 触发前先做即时可操作性校验：元素本来就不存在 / 不可见 /
+                            # 不可点时立刻失败，不再按 trigger_timeout 空转。
+                            # 解析本身也要设上限：页面冻结时 in-page 调用不会返回。
+                            resolve_task = asyncio.ensure_future(
+                                resolve_target(
+                                    self.page,
+                                    trigger,
+                                    None,
+                                    timeout_ms=params.trigger_timeout,
+                                    default_pick=LocatorPickEnum.STRICT,
+                                    actionability=ActionabilityCheck(),
+                                )
                             )
+                            if not await wait_bounded(
+                                resolve_task,
+                                resolve_budget_seconds(params.trigger_timeout),
+                            ):
+                                logger.warning(
+                                    f"[WaitForResponseAction] 触发元素解析超出预算: {trigger_desc}"
+                                )
+                                return self._fail(
+                                    start_time,
+                                    error=(
+                                        f"触发点击失败（element_unresponsive，"
+                                        f"{params.trigger_timeout:.0f}ms + 宽限内解析无响应，"
+                                        f"页面疑似冻结）: 定位器={trigger_desc}"
+                                    ),
+                                    logs=["元素解析超时，已放弃等待（页面疑似冻结）"],
+                                )
+                            target = await resolve_task
                         except LocatorNotFoundError as exc:
                             logger.warning(
                                 f"[WaitForResponseAction] 触发元素未命中: {trigger_desc}"
                             )
-                            return ActionResult(
-                                success=False,
+                            return self._fail(
+                                start_time,
                                 error=(
-                                    f"触发点击失败（{params.trigger_timeout}ms 内没有命中元素）: "
+                                    f"触发点击失败（{ElementFailureKindEnum.NOT_FOUND.value}，"
+                                    f"{params.trigger_timeout:.0f}ms 内没有命中元素）: "
                                     f"定位器={trigger_desc}"
                                 ),
-                                execution_time=time.time() - start_time,
-                                action_id=self.metadata.id,
-                                action_name=self.metadata.name,
                                 logs=[str(exc)],
                             )
-                        await target.locator.click(timeout=params.trigger_timeout)
+                        except LocatorNotActionableError as exc:
+                            logger.warning(
+                                f"[WaitForResponseAction] 触发元素不可操作"
+                                f"（{exc.kind.value}）: {trigger_desc}"
+                            )
+                            return self._fail(
+                                start_time,
+                                error=(
+                                    f"触发点击失败（{exc.kind.value}，未等待，即时状态判定）: "
+                                    f"定位器={trigger_desc}"
+                                ),
+                                logs=[str(exc)],
+                            )
+
+                        try:
+                            await guarded_click(
+                                self.page,
+                                target.locator,
+                                trigger_options,
+                                trigger_guard,
+                            )
+                        except PageFrameStalledError as exc:
+                            logger.warning(
+                                f"[WaitForResponseAction] 触发点击未产帧: {trigger_desc}"
+                            )
+                            return self._fail(start_time, error=str(exc), logs=[str(exc)])
+                        except ClickTimeoutError as exc:
+                            logger.warning(
+                                f"[WaitForResponseAction] 触发点击超出墙钟上限: {trigger_desc}"
+                            )
+                            return self._fail(start_time, error=str(exc), logs=[str(exc)])
                         trigger_done = True
-                response = await response_info.value
+                    # 等响应本身也必须「有界 + 弃管」：驱动侧卡死时 event.value
+                    # 永不返回（实测 4.5 分钟零日志），而这一层不能靠外层通用上限
+                    # （本动作的 params.timeout 只描述这一段，外层已按结构关闭）。
+                    wait_task = asyncio.ensure_future(event.value)
+                    wait_budget = max(0.5, params.timeout / 1000.0 + 2.0)
+                    if not await wait_bounded(wait_task, wait_budget):
+                        logger.warning(
+                            f"[WaitForResponseAction] 等待响应无响应，已弃管: "
+                            f"pattern={params.url_pattern} 预算={wait_budget:.1f}s"
+                        )
+                        return self._fail(
+                            start_time,
+                            error=(
+                                f"等待响应超时（{params.timeout}ms + 宽限内无匹配响应，"
+                                f"页面/网络疑似冻结）: pattern={params.url_pattern} "
+                                f"method={expected_method or 'ANY'} trigger={trigger_desc}"
+                            ),
+                            logs=[f"等待响应超过 {wait_budget:.1f}s 预算，已放弃等待"],
+                        )
+                    response = await wait_task
+                finally:
+                    # 提前收口时取消监听，不再空等那一次「本来就不会来的响应」。
+                    # ``_cancel`` 正是 ``__aexit__`` 在异常路径上调用的同一个动作；
+                    # 事件监听器随后由 Playwright 自身的超时清理统一摘除。
+                    if not event.is_done():
+                        event._cancel()
                 break
             except PlaywrightTimeoutError as exc:
                 if trigger is not None and not trigger_done:
+                    kind = classify_element_failure(str(exc))
                     logger.warning(
-                        f"[WaitForResponseAction] 触发点击超时: 定位器={trigger_desc}"
+                        f"[WaitForResponseAction] 触发点击超时（{kind.value}）: "
+                        f"定位器={trigger_desc}"
                     )
-                    return ActionResult(
-                        success=False,
+                    return self._fail(
+                        start_time,
                         error=(
-                            f"触发点击失败（{params.trigger_timeout}ms 内元素不可点击）: "
+                            f"触发点击失败（{kind.value}，"
+                            f"{params.trigger_timeout:.0f}ms 内元素不可点击）: "
                             f"定位器={trigger_desc}"
                         ),
-                        execution_time=time.time() - start_time,
-                        action_id=self.metadata.id,
-                        action_name=self.metadata.name,
                         logs=[f"{exc}"],
                     )
                 if attempt < max_attempts:
@@ -191,18 +322,31 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     f"pattern_type={params.pattern_type} method={expected_method} "
                     f"trigger={trigger_desc} attempts={attempt}"
                 )
-                return ActionResult(
-                    success=False,
+                return self._fail(
+                    start_time,
                     error=(
                         f"等待响应超时（{params.timeout}ms 内没有匹配的响应，"
                         f"已点击 {attempt} 次）: "
                         f"pattern={params.url_pattern} method={expected_method or 'ANY'} "
                         f"trigger={trigger_desc}"
                     ),
-                    execution_time=time.time() - start_time,
-                    action_id=self.metadata.id,
-                    action_name=self.metadata.name,
                     logs=[f"{exc}"],
+                )
+            except PlaywrightError as exc:
+                # 非超时的元素级失败（detached / 不可见 / 视口外 / 被遮挡 …）：
+                # 过去会一路冒泡到 BaseAction 变成笼统的「执行异常」，on_error 也看不出
+                # 该走哪条降级分支。这里收敛成带明确分类的失败结果。
+                kind = classify_element_failure(str(exc))
+                logger.warning(
+                    f"[WaitForResponseAction] 触发点击失败（{kind.value}）: "
+                    f"定位器={trigger_desc}"
+                )
+                return self._fail(
+                    start_time,
+                    error=(
+                        f"触发点击失败（{kind.value}）: 定位器={trigger_desc}"
+                    ),
+                    logs=[str(exc)],
                 )
 
         if response is None:  # pragma: no cover - 循环内已覆盖所有失败出口
@@ -236,6 +380,19 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             action_name=self.metadata.name,
         )
 
+    def _fail(
+        self, start_time: float, *, error: str, logs: list[str] | None = None
+    ) -> ActionResult[WaitForResponseResult]:
+        """构造失败结果（统一 execution_time / action 元信息，避免各处重复）。"""
+        return ActionResult(
+            success=False,
+            error=error,
+            execution_time=time.time() - start_time,
+            action_id=self.metadata.id,
+            action_name=self.metadata.name,
+            logs=logs or [],
+        )
+
     @staticmethod
     async def _read_body_text(response) -> str:
         """读取响应体文本并截断。
@@ -243,8 +400,15 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
         响应体可能已被重定向 / 连接复用等情况丢弃（``text()`` 抛错），
         此时按空串返回：状态码与 URL 已经足够判定，不能因为读不到正文就判整个动作失败。
         """
+        # 读正文同样要「有界 + 弃管」：连接半开时 text() 可以永远不返回
+        body_task = asyncio.ensure_future(response.text())
+        if not await wait_bounded(body_task, _BODY_READ_TIMEOUT_SECONDS):
+            logger.warning(
+                f"[WaitForResponseAction] 响应体读取超过 {_BODY_READ_TIMEOUT_SECONDS:.0f}s，按空串处理"
+            )
+            return ""
         try:
-            text = await response.text()
+            text = await body_task
         except Exception as exc:  # noqa: BLE001 - 正文不可读属于可预期情况
             logger.warning(f"[WaitForResponseAction] 响应体读取失败，按空串处理: {exc}")
             return ""

@@ -23,6 +23,7 @@ from playwright.async_api import Locator
 
 from app.models.execution.action_param_models import LocatorSpec
 from app.models.execution.enums import (
+    ElementFailureKindEnum,
     ElementStateEnum,
     LocatorPickEnum,
     LocatorStrategyEnum,
@@ -35,6 +36,100 @@ _MIN_CANDIDATE_TIMEOUT_MS = 500.0
 
 class LocatorNotFoundError(RuntimeError):
     """所有候选定位器都没能命中元素（由动作按 missing 策略决定失败或跳过）"""
+
+
+class LocatorNotActionableError(RuntimeError):
+    """元素已命中，但**不满足可操作性要求**（不可见 / 被禁用）。
+
+    与 :class:`LocatorNotFoundError` 区分开：前者是「页面上没有这个东西」，
+    后者是「有这个东西但现在不能操作」。二者排障方向完全不同（选择器失效 vs
+    页面状态没到位），必须给出不同的错误类型与文案，且都可立即判定、不必等待。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        description: str = "",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.description = description
+        self.reasons = reasons
+
+    @property
+    def kinds(self) -> tuple[ElementFailureKindEnum, ...]:
+        """把探测出的原因翻译成稳定分类（供日志 / 分支判断）。"""
+        kinds: list[ElementFailureKindEnum] = []
+        for reason in self.reasons:
+            if "not_visible" in reason:
+                kinds.append(ElementFailureKindEnum.NOT_VISIBLE)
+            elif "not_enabled" in reason:
+                kinds.append(ElementFailureKindEnum.DISABLED)
+            else:
+                kinds.append(ElementFailureKindEnum.UNKNOWN)
+        return tuple(kinds) or (ElementFailureKindEnum.UNKNOWN,)
+
+    @property
+    def kind(self) -> ElementFailureKindEnum:
+        return self.kinds[0]
+
+
+@dataclass(frozen=True)
+class ActionabilityCheck:
+    """命中元素后要满足的**可操作性要求**（站点无关，可配置）
+
+    只做**不等待**的即时探测（``locator.is_visible`` / ``locator.is_enabled``）：
+    元素本来就不存在 / 不可见 / 被禁用时立刻拿到可诊断结论，而不是让 Playwright
+    的 actionability 轮询（依赖 requestAnimationFrame）空转到超时。
+    """
+
+    visible: bool = True
+    enabled: bool = True
+
+
+def classify_element_failure(message: str) -> ElementFailureKindEnum:
+    """把 Playwright 的元素级错误文本归到 :class:`ElementFailureKindEnum`。
+
+    纯文本分类，不含任何站点 / 选择器判断：同样一句 "Element is not attached to
+    the DOM" 在哪个站点都意味着同一件事。
+    """
+    text = (message or "").lower()
+    if "not attached to the dom" in text or "element is not attached" in text:
+        return ElementFailureKindEnum.DETACHED
+    if "outside of the viewport" in text or "outside viewport" in text:
+        return ElementFailureKindEnum.OUTSIDE_VIEWPORT
+    if "intercepts pointer events" in text:
+        return ElementFailureKindEnum.OBSCURED
+    if "not enabled" in text:
+        return ElementFailureKindEnum.DISABLED
+    if "not visible" in text:
+        return ElementFailureKindEnum.NOT_VISIBLE
+    return ElementFailureKindEnum.UNKNOWN
+
+
+async def _probe_actionability(
+    locator: Locator, check: ActionabilityCheck
+) -> tuple[str, ...]:
+    """即时探测元素可操作性，返回不满足项（空元组 = 满足）。"""
+    reasons: list[str] = []
+    if check.visible:
+        try:
+            visible = await locator.is_visible()
+        except Exception as exc:  # noqa: BLE001 - 探测失败按不可用处理，但要能看见原因
+            reasons.append(f"visible 探测失败: {exc}")
+            visible = False
+        if not visible:
+            reasons.append("not_visible")
+    if check.enabled:
+        try:
+            enabled = await locator.is_enabled()
+        except Exception as exc:  # noqa: BLE001
+            reasons.append(f"enabled 探测失败: {exc}")
+            enabled = False
+        if not enabled:
+            reasons.append("not_enabled")
+    return tuple(reasons)
 
 
 @dataclass(frozen=True)
@@ -144,13 +239,17 @@ async def resolve_target(
     timeout_ms: float,
     default_pick: LocatorPickEnum = LocatorPickEnum.STRICT,
     wait_state: ElementStateEnum | None = None,
+    actionability: ActionabilityCheck | None = None,
 ) -> LocatorTarget:
     """把定位器（含候选链）解析成可操作目标
 
     行为：
     1. 按候选顺序逐个尝试，命中（达到 ``wait_state``）即返回，0 命中换下一个；
     2. 每个候选的等待时间按「剩余时间 / 剩余候选数」切分，可用 ``spec.timeout_ms`` 覆盖；
-    3. 全部候选超时 → 抛 :class:`LocatorNotFoundError`，错误信息列出试过的候选。
+    3. 给了 ``actionability`` 时，命中后再做一次**即时**可操作性探测
+       （visible / enabled），不满足则换下一个候选；全部候选都不满足 →
+       抛 :class:`LocatorNotActionableError`（可诊断，且**不等待**）；
+    4. 全部候选超时 → 抛 :class:`LocatorNotFoundError`，错误信息列出试过的候选。
 
     Args:
         root: Page / FrameLocator / Locator
@@ -160,6 +259,7 @@ async def resolve_target(
         default_pick: ``spec.pick`` 留空时采用的策略
             （单元素动作传 ``STRICT``，读取类动作传 ``ALL``）
         wait_state: 覆盖 ``spec.state`` 的等待状态（``None`` 用 spec 自己的）
+        actionability: 命中后的可操作性要求；``None`` 表示不做额外校验
     """
     candidates = build_candidates(root, locator, fallbacks)
     if not candidates:
@@ -167,6 +267,7 @@ async def resolve_target(
 
     deadline = asyncio.get_running_loop().time() + max(0.0, timeout_ms) / 1000.0
     tried: list[str] = []
+    not_actionable: list[str] = []
 
     for index, spec, collection in candidates:
         state = wait_state or spec.state
@@ -187,12 +288,39 @@ async def resolve_target(
         logger.info(
             f"[Locator] 候选 {index} 命中 {count} 个元素: {description}"
         )
+        target_locator = apply_pick(collection, spec, default_pick)
+
+        if actionability is not None:
+            # strict 且多命中时不能拿整个集合去探测（严格模式会直接抛多命中错误），
+            # 用第一个命中元素代表「这次点击真正会落到哪个节点」。
+            probe = (
+                collection.first
+                if spec.pick is None
+                and default_pick is LocatorPickEnum.STRICT
+                and count > 1
+                else target_locator
+            )
+            reasons = await _probe_actionability(probe, actionability)
+            if reasons:
+                detail = f"{description}（{'/'.join(reasons)}）"
+                not_actionable.append(detail)
+                logger.warning(f"[Locator] 候选 {index} 命中但不可操作: {detail}")
+                continue
+
         return LocatorTarget(
-            locator=apply_pick(collection, spec, default_pick),
+            locator=target_locator,
             collection=collection,
             candidate_index=index,
             count=count,
             description=description,
+        )
+
+    if not_actionable:
+        raise LocatorNotActionableError(
+            "元素命中但不可操作（未做等待，按即时状态判定）："
+            + " | ".join(not_actionable),
+            description=not_actionable[0].split("（")[0],
+            reasons=tuple(not_actionable),
         )
 
     raise LocatorNotFoundError(
@@ -209,11 +337,16 @@ async def resolve_or_skip(
     default_pick: LocatorPickEnum = LocatorPickEnum.STRICT,
     missing: MissingPolicyEnum = MissingPolicyEnum.FAIL,
     wait_state: ElementStateEnum | None = None,
+    actionability: ActionabilityCheck | None = None,
 ) -> LocatorTarget | None:
     """按 ``missing`` 策略解析定位器：命中返回目标，``missing=ignore`` 时未命中返回 None
 
     动作只需要区分「拿到元素」与「元素不存在且允许跳过」两种情况，
     避免每个动作各写一遍 try/except + 策略判断。
+
+    注意：``missing=ignore`` **只覆盖「没有这个元素」**；「有元素但不可操作」
+    （:class:`LocatorNotActionableError`）属于状态问题，不会被静默跳过，
+    必须让调用方看到可诊断原因。
     """
     try:
         return await resolve_target(
@@ -223,6 +356,7 @@ async def resolve_or_skip(
             timeout_ms=timeout_ms,
             default_pick=default_pick,
             wait_state=wait_state,
+            actionability=actionability,
         )
     except LocatorNotFoundError:
         if missing is MissingPolicyEnum.IGNORE:

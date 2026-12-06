@@ -27,6 +27,7 @@ from app.models.execution.condition_models import ConditionRule
 from app.models.execution.enums import (
     ElementStateEnum,
     ElementStateKindEnum,
+    FrameStallPolicyEnum,
     HttpBodyTypeEnum,
     HttpMethodEnum,
     KeyboardModifierEnum,
@@ -319,6 +320,51 @@ class ClickParams(MouseActionParams):
     )
     trial: bool = Field(
         default=False, description="仅执行可操作性检查而不执行实际操作，默认为 false"
+    )
+
+    # ── 可操作性与耗时护栏（站点无关的通用机制，见 click_guard）──
+    actionability_check: bool = Field(
+        default=True,
+        description=(
+            "点击前用**不等待**的即时探测校验元素 visible + enabled，未满足直接判失败"
+            "并给出可诊断原因（不做任何等待，避免元素本来就不存在时按超时空转）。"
+            "force=true 时本项被忽略（force 语义就是跳过可操作性检查）"
+        ),
+    )
+    wall_time_factor: float = Field(
+        default=1.5,
+        ge=0,
+        le=10,
+        description=(
+            "点击**实际耗时上限**相对 timeout 的倍率：超过 timeout×倍率即判失败，"
+            "不再无限空转。0 表示不设墙钟上限（保持旧行为）"
+        ),
+    )
+    frame_stall_policy: FrameStallPolicyEnum = Field(
+        default=FrameStallPolicyEnum.FORCE,
+        description=(
+            "点击前探测到「页面未产帧」（rAF 不推进）时的策略："
+            "force=跳过 actionability（rAF 无关）直接点并记 page_frame_stalled 告警；"
+            "fail=直接判失败；ignore=不做帧探测（只受墙钟上限约束）"
+        ),
+    )
+    frame_probe_window_ms: float = Field(
+        default=300,
+        ge=0,
+        le=5000,
+        description=(
+            "帧探测窗口（毫秒）：窗口内 requestAnimationFrame 一次都没触发即判定未产帧；"
+            "0 表示关闭帧探测"
+        ),
+    )
+    frame_probe_ttl_seconds: float = Field(
+        default=30,
+        ge=0,
+        le=3600,
+        description=(
+            "帧探测结果在**同一页面**上的有效期（秒）：一个 TTL 窗口内只探测一次，"
+            "避免给每次快点击都加探测开销"
+        ),
     )
 
 
@@ -649,6 +695,23 @@ class WaitForResponseParams(BaseActionParams):
         ge=0,
         le=30000,
         description="两次触发重试之间的等待（毫秒），仅 trigger_retries>0 时生效",
+    )
+    trigger_wall_time_factor: float = Field(
+        default=1.5,
+        ge=0,
+        le=10,
+        description=(
+            "触发点击的**实际耗时上限**相对 trigger_timeout 的倍率：超过即判失败，"
+            "不再无限空转（页面未产帧时 Playwright 的可操作性轮询会长时间不返回）。"
+            "0 表示不设墙钟上限"
+        ),
+    )
+    trigger_frame_stall_policy: FrameStallPolicyEnum = Field(
+        default=FrameStallPolicyEnum.FORCE,
+        description=(
+            "触发点击迟迟不返回且确认「页面未产帧」时的策略，"
+            "语义与 click 动作的 frame_stall_policy 一致"
+        ),
     )
     timeout: float = Field(
         default=30000, ge=1000, le=300000, description="等待响应的超时时间（毫秒）"
@@ -1396,15 +1459,44 @@ class LoopParams(BaseActionParams):
     )
 
     # ── 每轮固定间隔（成功/失败都生效，类似 finally）──
-    iteration_wait_seconds: float = Field(
-        default=0,
-        ge=0,
-        le=600,
+    iteration_wait_seconds: float | str | None = Field(
+        default=None,
         description=(
             "每轮循环结束后的固定等待秒数（成功与失败都等待，类似 finally）；"
-            "0 表示不等待。用于控制整批节奏、降低连续操作触发的风控"
+            "0 / 留空表示不等待。用于控制整批节奏、降低连续操作触发的风控。"
+            "可写成 {{工作流变量}} 模板（如 '{{loop_iteration_wait_seconds}}'），"
+            "由**工作流变量**在运行时赋值——节奏属于工作流配置，改变量即可，"
+            "不必改动作；变量缺失时回落服务端默认值"
         ),
     )
+
+    @field_validator("iteration_wait_seconds", mode="before")
+    @classmethod
+    def _normalize_iteration_wait(cls, value: object) -> float | str | None:
+        """数字字符串归一成数字，保留 ``{{...}}`` 模板，非法值直接拒绝。
+
+        ``loop_iteration_wait_seconds`` 允许两种写法（数字 / 模板），必须在这里
+        收口，避免脏值一路带到引擎的 ``float()`` 上才炸。
+        """
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            seconds = float(value)
+        else:
+            text = str(value).strip()
+            if "{{" in text:
+                return text
+            if not text:
+                return None
+            try:
+                seconds = float(text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"iteration_wait_seconds 应为秒数或 {{变量}} 模板，实际为 {value!r}"
+                ) from exc
+        if seconds < 0 or seconds > 600:
+            raise ValueError("iteration_wait_seconds 必须在 0~600 秒之间")
+        return seconds
 
     # ── 通用护栏（与站点/业务无关，见 docs/长跑运行内存加固计划书.md §3.5）──
     # 留空（None）时回落服务端配置 workflow_loop_default_max_*；0 = 不限制。

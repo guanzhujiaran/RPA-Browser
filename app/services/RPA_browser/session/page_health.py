@@ -24,6 +24,8 @@ Chrome 的 renderer 进程可能因内存压力 / 渲染异常直接崩溃，Pla
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from loguru import logger
@@ -178,6 +180,116 @@ async def recover_page(
     return new_page
 
 
+@dataclass(frozen=True)
+class FrameProgress:
+    """一次「页面是否在产帧」的探测结果（站点无关，只测渲染进度）。
+
+    - ``frames``：探测窗口内 requestAnimationFrame 实际回调次数；
+    - ``window_ms``：探测窗口长度；
+    - ``error``：探测本身失败（页面崩溃 / 已关闭）时的异常文本，此时
+      无法判定是否产帧，``stalled`` 一律为 False（不让探测失败误判成未产帧）；
+    - ``timed_out``：探测请求本身在「窗口 + 宽限」内都没能返回——渲染进程
+      已经冻结到连 ``setTimeout`` 都跑不了，属于最严重的「不产帧」形态。
+      **不能**把这种页面当成「探测失败、照常点击」，否则后续每次 Playwright
+      调用都会一直挂着（实测有 4 分钟无任何日志的静默挂死）。
+    """
+
+    frames: int
+    window_ms: float
+    error: str | None = None
+    timed_out: bool = False
+
+    @property
+    def stalled(self) -> bool:
+        """是否**确认**页面未产帧（探测失败时不判定）。"""
+        return self.error is None and self.frames <= 0
+
+    @property
+    def renderer_frozen(self) -> bool:
+        """页面是否「冻结到无法产帧」（含探测卡死这种更严重的形态）。"""
+        return self.stalled or self.timed_out
+
+    def describe(self) -> str:
+        if self.timed_out:
+            return f"帧探测无响应（>{self.window_ms:.0f}ms，渲染进程疑似冻结）"
+        if self.error is not None:
+            return f"帧探测失败（{self.error}）"
+        return f"{self.window_ms:.0f}ms 内产帧 {self.frames} 次"
+
+
+#: 帧探测的宽限秒数：窗口之外再多等这么久，仍未返回即认为渲染进程冻结
+#: （页面仍在正常跑的时候，探测一定能在窗口结束时返回）。
+_FRAME_PROBE_GRACE_SECONDS: Final[float] = 1.0
+
+
+#: 帧探测脚本：用 ``setTimeout`` 收尾，**不依赖 rAF 触发**，
+#: 因此页面哪怕一帧都不渲染，探测也能在窗口结束后正常返回 0。
+_FRAME_PROBE_JS: Final[str] = """
+    async (windowMs) => {
+      let frames = 0;
+      let running = true;
+      const tick = () => {
+        frames += 1;
+        if (running) requestAnimationFrame(tick);
+      };
+      try {
+        requestAnimationFrame(tick);
+      } catch (e) {
+        return { frames: 0, error: String(e) };
+      }
+      await new Promise((resolve) => setTimeout(resolve, windowMs));
+      running = false;
+      return { frames, error: null };
+    }
+"""
+
+
+async def probe_frame_progress(
+    page: "Page", *, window_ms: float = 300
+) -> FrameProgress:
+    """测量页面在 ``window_ms`` 内产出多少渲染帧（用于识别「页面未产帧」）。
+
+    为什么需要它：Playwright 的可操作性轮询（元素是否 stable）依赖渲染线程的
+    ``requestAnimationFrame``。有头 Chromium 跑在 Xvfb / 页面被遮挡、退到后台时
+    rAF 可能完全不触发，"等元素稳定" 就会一直等不到结论——配置 5s 的 click
+    实测空转上百秒，日志里却看不出任何原因。这里给动作层一个**可区分**的判断依据。
+
+    Args:
+        page: 待探测页面。
+        window_ms: 探测窗口（毫秒），窗口内 0 次 rAF 即判定未产帧。
+
+    Returns:
+        :class:`FrameProgress`；页面不可用时返回带 ``error`` 的结果。
+    """
+    if not is_usable(page):
+        return FrameProgress(frames=0, window_ms=max(0.0, window_ms), error="页面不可用")
+    window = max(0.0, window_ms)
+    # 必须自己套超时：探测脚本靠 in-page ``setTimeout`` 收尾，渲染进程冻结时
+    # 它永远不返回，``page.evaluate`` 就会无限挂住——护栏本身变成新的挂死点。
+    # 且超时后**只能弃管**（见 click_guard.wait_bounded）：取消 Playwright 调用
+    # 不保证会返回，``await`` 它等于把护栏重新变成一个挂死点。
+    from app.services.execution.click_guard import wait_bounded
+
+    probe_task = asyncio.ensure_future(page.evaluate(_FRAME_PROBE_JS, window))
+    if not await wait_bounded(probe_task, window / 1000.0 + _FRAME_PROBE_GRACE_SECONDS):
+        return FrameProgress(frames=0, window_ms=window, timed_out=True)
+    try:
+        raw = await probe_task
+    except Exception as exc:  # noqa: BLE001 - 探测失败不能影响动作主流程
+        return FrameProgress(frames=0, window_ms=window, error=str(exc))
+
+    frames = 0
+    error = None
+    if isinstance(raw, dict):
+        try:
+            frames = int(raw.get("frames") or 0)
+        except (TypeError, ValueError):
+            frames = 0
+        raw_error = raw.get("error")
+        error = str(raw_error) if raw_error else None
+    return FrameProgress(frames=frames, window_ms=max(0.0, window_ms), error=error)
+
+
 def page_url(page: "Page", default: str = "") -> str:
     """安全读取页面 URL（崩溃页读取可能抛异常）。"""
     try:
@@ -195,11 +307,13 @@ def _describe(page: "Page | None") -> str:
 
 
 __all__ = [
+    "FrameProgress",
     "attach_crash_watcher",
     "is_crash_error",
     "is_crashed",
     "is_usable",
     "mark_crashed",
     "page_url",
+    "probe_frame_progress",
     "recover_page",
 ]

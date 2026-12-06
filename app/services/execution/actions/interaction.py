@@ -41,16 +41,37 @@ from app.models.execution.enums import (
     SelectOptionByEnum,
     WaitMatchEnum,
 )
+from app.services.execution.click_guard import (
+    FRAME_STALLED_MARKER,
+    ClickGuardConfig,
+    ClickOptions,
+    ClickTimeoutError,
+    guarded_click,
+    resolve_budget_seconds,
+    wait_bounded,
+)
 from app.services.execution.locator import (
+    ActionabilityCheck,
+    LocatorNotActionableError,
     apply_pick,
     build_candidates,
     build_locator,
+    classify_element_failure,
     describe_spec,
     resolve_or_skip,
 )
 from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 
 from app.services.RPA_browser.session.page_health import is_crash_error, mark_crashed
+
+
+def _min_budget(*values: float | None) -> float | None:
+    """在若干预算里取最紧的那个（``None`` = 不限制，忽略）。
+
+    用于把「解析预算」和「动作剩余总预算」合并成实际生效的上限。
+    """
+    limits = [v for v in values if v is not None]
+    return min(limits) if limits else None
 
 
 class ClickAction(BaseAction[ClickParams]):
@@ -76,50 +97,72 @@ class ClickAction(BaseAction[ClickParams]):
             )
 
         locator_spec = validated_params.locator
-        button = validated_params.button
-        click_count = validated_params.click_count
-        delay = validated_params.delay
         force = validated_params.force
-        modifiers = validated_params.modifiers
         position = validated_params.position
         timeout = validated_params.timeout
-        trial = validated_params.trial
+        click_count = validated_params.click_count
+
+        click_options = ClickOptions(
+            button=str(validated_params.button),
+            click_count=click_count,
+            delay_ms=float(validated_params.delay or 0),
+            modifiers=tuple(str(m) for m in (validated_params.modifiers or ())),
+            x=position.x if position is not None else None,
+            y=position.y if position is not None else None,
+            trial=validated_params.trial,
+            force=force,
+        )
+        guard_config = ClickGuardConfig(
+            timeout_ms=float(timeout),
+            wall_time_factor=float(validated_params.wall_time_factor),
+            frame_probe_window_ms=float(validated_params.frame_probe_window_ms),
+            frame_probe_ttl_seconds=float(validated_params.frame_probe_ttl_seconds),
+            stall_policy=validated_params.frame_stall_policy,
+        )
+
+        # 整个 click 动作（解析 + 点击）共用一份墙钟预算：拆成两段各自限额时，
+        # 「解析 3s + 点击 6s」会跑出 9s，超过验收口径的 timeout × 1.5。
+        action_mono_started = time.monotonic()
+        total_budget = guard_config.wall_timeout_seconds
+
+        def _remaining_budget() -> float | None:
+            if total_budget is None:
+                return None
+            return max(0.0, total_budget - (time.monotonic() - action_mono_started))
 
         try:
-            # 构建 click 参数字典（符合 Playwright API）
-            click_kwargs: dict[str, Any] = {"button": button}
-
-            if click_count != 1:
-                click_kwargs["click_count"] = click_count
-
-            if delay > 0:
-                click_kwargs["delay"] = delay
-
-            if force:
-                click_kwargs["force"] = force
-
-            if modifiers:
-                # 将 KeyboardModifierEnum 转换为字符串列表
-                click_kwargs["modifiers"] = [str(m) for m in modifiers]
-
-            if position is not None:
-                click_kwargs["position"] = {"x": position.x, "y": position.y}
-
-            if timeout != 30000:
-                click_kwargs["timeout"] = timeout
-
-            if trial:
-                click_kwargs["trial"] = trial
-
             if locator_spec is not None:
-                target = await resolve_or_skip(
-                    self.page,
-                    locator_spec,
-                    validated_params.fallbacks,
-                    timeout_ms=timeout,
-                    default_pick=LocatorPickEnum.STRICT,
-                    missing=validated_params.missing,
+                # force 的语义就是「跳过可操作性检查」，此时不再做 visible/enabled 预校验
+                actionability = (
+                    ActionabilityCheck()
+                    if validated_params.actionability_check and not force
+                    else None
                 )
+                # 解析阶段同样要设上限：渲染进程冻结时 ``locator.wait_for`` /
+                # ``is_visible`` 这类 in-page 调用会一直不返回（实测有 4 分钟零日志
+                # 的静默挂死），仅靠后面的墙钟护栏兜不住。
+                resolve_task = asyncio.ensure_future(
+                    resolve_or_skip(
+                        self.page,
+                        locator_spec,
+                        validated_params.fallbacks,
+                        timeout_ms=timeout,
+                        default_pick=LocatorPickEnum.STRICT,
+                        missing=validated_params.missing,
+                        actionability=actionability,
+                    )
+                )
+                # 超时即弃管：Playwright 调用被取消后可能不返回，不能 await 它
+                if not await wait_bounded(
+                    resolve_task,
+                    _min_budget(
+                        resolve_budget_seconds(timeout), _remaining_budget()
+                    ),
+                ):
+                    raise ClickTimeoutError(
+                        f"元素解析超出预算（{timeout:.0f}ms + 宽限），页面疑似冻结或无响应"
+                    )
+                target = await resolve_task
                 if target is None:
                     return ActionResult(
                         success=True,
@@ -129,19 +172,23 @@ class ClickAction(BaseAction[ClickParams]):
                         action_id=self.metadata.id,
                         action_name=self.metadata.name,
                     )
-                click_kwargs["timeout"] = timeout
-                locator = target.locator
                 logger.info(
-                    f"[ClickAction] Locator 点击参数: {click_kwargs} "
-                    f"命中={target.description}"
+                    f"[ClickAction] 命中={target.description} 预算={guard_config.describe_budget()}"
                 )
 
-                if click_count == 2:
-                    dblclick_kwargs = click_kwargs.copy()
-                    dblclick_kwargs.pop("click_count", None)
-                    await locator.dblclick(**dblclick_kwargs)
-                else:
-                    await locator.click(**click_kwargs)
+                outcome = await guarded_click(
+                    self.page,
+                    target.locator,
+                    click_options,
+                    guard_config,
+                    double=click_count == 2,
+                    budget_seconds=_remaining_budget(),
+                )
+                logs: list[str] = []
+                if outcome.forced:
+                    logs.append(
+                        f"{FRAME_STALLED_MARKER}: 页面未产帧，已跳过稳定性等待（force）完成点击"
+                    )
             else:
                 if position is None:
                     raise ValueError("没有 locator 时必须提供 position")
@@ -155,15 +202,50 @@ class ClickAction(BaseAction[ClickParams]):
                     await self.page.mouse.click(position.x, position.y, click_count=2)
                 else:
                     await self.page.mouse.click(position.x, position.y)
+                logs = []
 
             return ActionResult(
                 success=True,
                 data=ClickResult(clicked=True),
+                logs=logs,
                 execution_time=time.time() - start_time,
                 action_id=self.metadata.id,
                 action_name=self.metadata.name,
             )
 
+        except LocatorNotActionableError as e:
+            # 元素存在但不可操作：即时判定，不再等满 timeout
+            logger.warning(f"[ClickAction] 元素不可操作: {e}")
+            return ActionResult(
+                success=False,
+                error=f"点击失败（元素不可操作，未等待）: {e}",
+                logs=[str(e)],
+                execution_time=time.time() - start_time,
+                action_id=self.metadata.id,
+                action_name=self.metadata.name,
+            )
+        except ClickTimeoutError as e:
+            logger.warning(f"[ClickAction] 点击超出墙钟上限: {e}")
+            return ActionResult(
+                success=False,
+                error=str(e),
+                logs=[str(e)],
+                execution_time=time.time() - start_time,
+                action_id=self.metadata.id,
+                action_name=self.metadata.name,
+            )
+        except PlaywrightTimeoutError as e:
+            # Playwright 自己的 actionability 超时（在墙钟预算内）：给出可诊断分类
+            kind = classify_element_failure(str(e))
+            logger.warning(f"[ClickAction] 点击失败（{kind.value}）: {e}")
+            return ActionResult(
+                success=False,
+                error=f"点击失败（{kind.value}）: {e}",
+                logs=[str(e)],
+                execution_time=time.time() - start_time,
+                action_id=self.metadata.id,
+                action_name=self.metadata.name,
+            )
         except Exception as e:
             logger.warning(f"[ClickAction] 点击操作执行异常: {e}")
             return ActionResult(

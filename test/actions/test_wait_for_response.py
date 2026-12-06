@@ -126,6 +126,68 @@ class TestWaitForResponseAction:
         assert result.data.response_text == ""
 
     @pytest.mark.asyncio(loop_scope="session")
+    async def test_trigger_missing_element_fails_fast(self):
+        """触发元素不存在：按 trigger_timeout 快速失败（<5s），错误带 not_found"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content("<div>no button here</div>")
+        started = asyncio.get_running_loop().time()
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                trigger_locator=LocatorSpec(value="#not-exist"),
+                trigger_timeout=2000,
+                timeout=8000,
+                trigger_retries=2,
+            ),
+        )
+        result = await action.execute()
+        elapsed = asyncio.get_running_loop().time() - started
+
+        assert not result.success
+        assert "触发点击失败" in (result.error or "")
+        assert "not_found" in (result.error or "")
+        assert elapsed < 5.0, f"元素不存在应在 trigger_timeout 内收口，实际 {elapsed:.2f}s"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_trigger_hidden_element_fails_fast(self):
+        """触发元素在 DOM 里但不可见：即时判失败（不等 trigger_timeout）"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            "<style>#go { display: none; }</style><button id='go'>提交</button>"
+        )
+        started = asyncio.get_running_loop().time()
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=5000,
+                timeout=8000,
+            ),
+        )
+        result = await action.execute()
+        elapsed = asyncio.get_running_loop().time() - started
+
+        assert not result.success
+        assert "not_visible" in (result.error or "")
+        assert elapsed < 5.0, f"不可见元素应即时失败，实际 {elapsed:.2f}s"
+
+    @pytest.mark.asyncio(loop_scope="session")
     async def test_missing_url_pattern_fails(self):
         """url_pattern 必填"""
         from pydantic import ValidationError
@@ -260,7 +322,11 @@ class TestWaitForResponseAction:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_trigger_retries_exhausted_reports_attempts(self):
-        """重试用尽仍无请求：失败信息带上实际点击次数，便于区分「点了没用」与「没点」"""
+        """重试用尽仍无请求：失败信息带上实际点击次数，便于区分「点了没用」与「没点」
+
+        触发重试有硬上限 1 次：配置 2 次也只会点 2 下（首次 + 1 次重试）。
+        多试只会把一次失败拖成几十秒空转。
+        """
         from app.services.execution.actions.wait_for_response import (
             WaitForResponseAction,
         )
@@ -284,7 +350,7 @@ class TestWaitForResponseAction:
         result = await action.execute()
 
         assert not result.success
-        assert "已点击 3 次" in (result.error or "")
+        assert "已点击 2 次" in (result.error or "")
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_trigger_retries_default_off(self):

@@ -1068,6 +1068,10 @@ class ConditionIterator(LoopIterator):
 class LoopAction(BaseAction[LoopParams]):
     """循环操作"""
 
+    # 循环的 params.timeout 只是子步骤默认值；整体时长由 max_duration_seconds 管，
+    # 不能再套单动作墙钟上限（否则正常的长循环会被掐死）。
+    guard_wall_clock: bool = False
+
     action_id: BuiltinActionType = BuiltinActionType.LOOP
     action_type: BuiltinActionType = BuiltinActionType.LOOP
     params: LoopParams
@@ -1537,6 +1541,7 @@ class LoopAction(BaseAction[LoopParams]):
 
 
 class IfElseAction(BaseAction[IfElseParams]):
+    guard_wall_clock: bool = False
     """条件分支控制流操作"""
 
     action_id: BuiltinActionType = BuiltinActionType.IF_ELSE
@@ -1720,6 +1725,7 @@ class IfElseAction(BaseAction[IfElseParams]):
 
 
 class ParallelAction(BaseAction[ParallelParams]):
+    guard_wall_clock: bool = False
     """多分支并行执行：每个分支可绑定独立页面，分支之间用 asyncio 并发。"""
 
     action_id: BuiltinActionType = BuiltinActionType.PARALLEL
@@ -1885,6 +1891,7 @@ register_action_class(IfElseAction)
 
 
 class CompositeAction(BaseAction[CompositeParams]):
+    guard_wall_clock: bool = False
     """组合动作基类 - 使用责任链模式执行步骤"""
 
     action_id: BuiltinActionType = BuiltinActionType.COMPOSITE

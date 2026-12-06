@@ -77,6 +77,8 @@ def _build_scope(items_count: int = 4) -> Scope:
         "llm_server_url": "https://openrouter.ai/api/v1",
         "llm_system_prompt": "你是B站普通用户",
         "llm_fallbacks": "[]",
+        # 循环每轮冷却由工作流变量赋值（动作里写的是 {{loop_iteration_wait_seconds}}）
+        "loop_iteration_wait_seconds": 5,
         "others_data": {
             "items": [
                 {

@@ -124,6 +124,10 @@ _DB_CACHE_TTL = 30.0
 # 避免队列不可用时每条日志都触发一次 broker 建连等待、拖死 RPA 执行线程
 _MQ_COOLDOWN_UNTIL: float = 0.0
 
+#: 单条日志投递队列的上限（秒）：投递失败只影响「异步落库」这条快路径，
+#: 超时后走熔断 + 同步直写，绝不能让日志把执行拖住。
+_PUBLISH_TIMEOUT_SECONDS: float = 5.0
+
 
 async def _resolve_db_log_option(action_id: str) -> Optional[ActionLogOption]:
     """从 CompositeActionModel 的 log_* 字段解析自定义操作的采集配置（三态）。
@@ -449,13 +453,23 @@ async def _persist(record: ActionLogRecord) -> None:
     global _MQ_COOLDOWN_UNTIL
     if settings.action_log_use_mq and time.monotonic() >= _MQ_COOLDOWN_UNTIL:
         try:
-            await publish_action_log(
-                ActionLogMessage(
-                    schema_version=ACTION_LOG_SCHEMA_VERSION,
-                    record=record.model_dump(mode="json"),
-                ),
-                amqp_url=settings.rabbitmq_url,
+            # 投递必须**有界**：broker 连接半开 / 发布确认拿不到时，
+            # ``publish`` 会一直挂着，把整个工作流卡在「写日志」这一步
+            # （表现和动作挂死一样：零日志、零 action_timeout、进程还在跑）。
+            publish_task = asyncio.ensure_future(
+                publish_action_log(
+                    ActionLogMessage(
+                        schema_version=ACTION_LOG_SCHEMA_VERSION,
+                        record=record.model_dump(mode="json"),
+                    ),
+                    amqp_url=settings.rabbitmq_url,
+                )
             )
+            if not await wait_bounded(publish_task, _PUBLISH_TIMEOUT_SECONDS):
+                raise TimeoutError(
+                    f"投递日志队列超过 {_PUBLISH_TIMEOUT_SECONDS:.0f}s 未返回，已放弃"
+                )
+            await publish_task
             return
         except Exception:
             _MQ_COOLDOWN_UNTIL = (
