@@ -12,7 +12,7 @@
   "id": 2,
   "action_id": 104682832,
   "name": "参与B站抽奖",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "action_type": "COMPOSITE",
   "parameters_schema": [],
   "steps": [
@@ -985,7 +985,7 @@
                     "trigger_locator": {
                       "value": ".bili-dyn-share-publishing__action"
                     },
-                    "trigger_timeout": 3000,
+                    "trigger_timeout": 8000,
                     "timeout": 8000,
                     "trigger_retries": 1,
                     "trigger_retry_interval": 2000
@@ -1706,7 +1706,7 @@
                                       "trigger_locator": {
                                         "value": ".bili-dyn-share-publishing__action"
                                       },
-                                      "trigger_timeout": 3000,
+                                      "trigger_timeout": 8000,
                                       "timeout": 8000,
                                       "trigger_retries": 1,
                                       "trigger_retry_interval": 2000
@@ -2483,7 +2483,7 @@
                           "trigger_locator": {
                             "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
                           },
-                          "trigger_timeout": 3000,
+                          "trigger_timeout": 8000,
                           "timeout": 8000,
                           "trigger_retries": 1,
                           "trigger_retry_interval": 2000
@@ -2634,7 +2634,7 @@
                                 "trigger_locator": {
                                   "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
                                 },
-                                "trigger_timeout": 3000,
+                                "trigger_timeout": 8000,
                                 "timeout": 8000,
                                 "trigger_retries": 1,
                                 "trigger_retry_interval": 1500
@@ -2801,7 +2801,7 @@
                                       "trigger_locator": {
                                         "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
                                       },
-                                      "trigger_timeout": 3000,
+                                      "trigger_timeout": 8000,
                                       "timeout": 8000,
                                       "trigger_retries": 1,
                                       "trigger_retry_interval": 1500
@@ -3122,7 +3122,7 @@
                                 "trigger_locator": {
                                   "value": ".bili-dyn-share-publishing__action"
                                 },
-                                "trigger_timeout": 3000,
+                                "trigger_timeout": 8000,
                                 "timeout": 8000,
                                 "trigger_retries": 1,
                                 "trigger_retry_interval": 2000

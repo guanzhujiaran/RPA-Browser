@@ -363,3 +363,86 @@ class TestWaitForResponseAction:
 
         with pytest.raises(ValidationError):
             WaitForResponseParams(url_pattern="**/api/ping", trigger_retries=9)
+
+
+#: 发布按钮「慢但正常」：入场动画 5s 才停稳，Playwright 的可操作性轮询要等它稳定。
+#: 这正是实测失败形态（B站发布按钮点击耗时 4.5~7.5s，远超 3000ms×1.5 的墙钟上限）。
+_SLOW_SETTLING_PUBLISH_HTML = """
+<html><body>
+  <style>
+    @keyframes settle { from { transform: translateX(0px); } to { transform: translateX(60px); } }
+    #pub { position: absolute; top: 40px; left: 20px; animation: settle 5s linear forwards; }
+  </style>
+  <button id="pub"
+          onclick="fetch('https://mock.local/x/v2/reply/add', {method: 'POST', body: '{}'})">
+    发布
+  </button>
+</body></html>
+"""
+
+
+class TestSlowPublishTrigger:
+    """触发点击的墙钟预算必须覆盖「页面在渲染、但可操作性迟迟不满足」的慢点击"""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, page: Page):
+        self.page = page
+
+    async def _prepare(self) -> None:
+        async def _handler(route: Route) -> None:
+            await route.fulfill(status=200, body='{"code":0}')
+
+        await self.page.unroute_all()
+        await self.page.route("**/x/v2/reply/add**", _handler)
+        await self.page.set_content(_SLOW_SETTLING_PUBLISH_HTML)
+
+    async def _run(self, trigger_timeout: float, wall_factor: float = 1.5):
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/x/v2/reply/add**",
+                pattern_type=UrlPatternTypeEnum.GLOB,
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#pub"),
+                trigger_timeout=trigger_timeout,
+                trigger_wall_time_factor=wall_factor,
+                timeout=8000,
+            ),
+        )
+        return await action.execute()
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_budget_8000_lets_slow_publish_click_through(self):
+        """预算 8000ms（墙钟 12s）覆盖 5s 级别的慢点击：请求正常发出并命中"""
+        await self._prepare()
+
+        result = await self._run(trigger_timeout=8000)
+
+        assert result.success, result.error
+        assert result.data.response_status == 200
+        assert result.execution_time > 5.0, "点击确实很慢，不是碰巧即时完成"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_wall_clock_timeout_reports_effective_budget_and_dispatch(self):
+        """墙钟收口时：文案报本次生效预算，并标注鼠标事件是否已派发
+
+        这里把倍率压到 0.5（墙钟 1.5s < 点击自带的 3000ms），复现「Playwright
+        自己的 timeout 不生效、由护栏收口」的形态。
+        """
+        await self._prepare()
+
+        result = await self._run(trigger_timeout=3000, wall_factor=0.5)
+
+        assert not result.success
+        error = result.error or ""
+        assert "点击实际耗时" in error
+        # 生效预算必须与 elapsed 同一量级（旧文案会报配置的 4.50s，与 1.6s 矛盾）
+        assert "1.50s 墙钟上限" in error
+        assert "鼠标事件未派发" in error
+        assert result.execution_time >= 1.5

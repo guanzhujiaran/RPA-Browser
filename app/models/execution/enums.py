@@ -130,6 +130,27 @@ class FrameStallPolicyEnum(StrEnumAutoDoc):
     """不做帧探测，只受墙钟上限约束（保持旧行为）"""
 
 
+class ClickDispatchStateEnum(StrEnumAutoDoc):
+    """点击墙钟超限后「鼠标事件是否已经派发」的判定结果（站点无关）
+
+    背景：墙钟超限的点击是被**取消**的，无法保证撤回——如果鼠标事件已经发出，
+    重试就可能造成重复副作用（重复评论 / 重复点赞）；如果还没发出，重试是安全的。
+    因此失败时必须能区分这两种情况，而不是笼统报「超时」。
+
+    判定方式：点击前在页面上挂事件计数（document 捕获阶段统计 pointerdown /
+    mousedown / click），超时后回读计数是否增长。不含任何站点 / 选择器分支。
+    """
+
+    DISPATCHED = "dispatched"
+    """观测到鼠标事件：点击确实发出去了，**不可重试**（会重复点击）"""
+
+    NOT_DISPATCHED = "not_dispatched"
+    """观测窗口内没有任何鼠标事件：点击没有真正发出，重试是安全的"""
+
+    UNKNOWN = "unknown"
+    """无法判定（未开启探测 / 探测不可用 / 页面冻结读不到计数）"""
+
+
 class WaitMatchEnum(StrEnumAutoDoc):
     """等待动作的多元素匹配范围
 

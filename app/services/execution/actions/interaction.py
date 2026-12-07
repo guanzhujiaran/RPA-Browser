@@ -189,6 +189,10 @@ class ClickAction(BaseAction[ClickParams]):
                     logs.append(
                         f"{FRAME_STALLED_MARKER}: 页面未产帧，已跳过稳定性等待（force）完成点击"
                     )
+                if outcome.retried_after_timeout:
+                    logs.append(
+                        "点击超时（确认鼠标事件未派发）后按 force 重试一次，本次成功"
+                    )
             else:
                 if position is None:
                     raise ValueError("没有 locator 时必须提供 position")
