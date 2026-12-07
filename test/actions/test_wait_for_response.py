@@ -13,6 +13,16 @@ from app.models.execution.action_params import LocatorSpec, WaitForResponseParam
 from app.models.execution.enums import HttpMethodEnum, UrlPatternTypeEnum
 
 
+@pytest.fixture(autouse=True)
+def clear_frame_cache(page: Page):
+    """帧探测结果按页缓存 TTL：逐用例失效，避免上一用例的「未产帧」结论污染后续点击。"""
+    from app.services.execution.click_guard import invalidate_frame_state
+
+    invalidate_frame_state(page)
+    yield
+    invalidate_frame_state(page)
+
+
 class TestWaitForResponseAction:
     """等待 HTTP 响应"""
 
@@ -264,6 +274,55 @@ class TestWaitForResponseAction:
 
         assert not result.success
         assert "触发点击失败" in (result.error or "")
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_failure_logs_include_element_diagnostics(self):
+        """失败时 logs 带选择器 / 命中数 / 元素 / 布局 / 中心点 / 鼠标派发状态"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            """
+            <button id="go">发布</button>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                window.__clicked = (window.__clicked || 0) + 1;
+              });
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/nothing-here",
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=3000,
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        joined = "\n".join(result.logs)
+        for needle in (
+            "触发元素诊断",
+            "选择器=css=#go",
+            "命中数=1",
+            "BUTTON#go",
+            "outerHTML=",
+            "disabled=false",
+            "boundingClientRect=",
+            "中心点=",
+            "elementFromPoint=",
+            "鼠标事件诊断",
+            "派发状态=已派发",
+        ):
+            assert needle in joined, f"logs 缺少 {needle}: {joined}"
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_trigger_timeout_bounds(self):

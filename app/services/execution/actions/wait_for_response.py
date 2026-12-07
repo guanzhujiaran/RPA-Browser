@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from dataclasses import dataclass, replace
+from typing import Any
 
 from loguru import logger
 from playwright._impl._errors import Error as PlaywrightError
@@ -34,6 +36,7 @@ from app.services.execution.click_guard import (
     ClickOptions,
     ClickTimeoutError,
     PageFrameStalledError,
+    dispatch_probe_of_error,
     guarded_click,
     resolve_budget_seconds,
     wait_bounded,
@@ -42,6 +45,7 @@ from app.services.execution.locator import (
     ActionabilityCheck,
     LocatorNotActionableError,
     LocatorNotFoundError,
+    LocatorTarget,
     classify_element_failure,
     describe_spec,
     resolve_target,
@@ -59,6 +63,218 @@ _BODY_READ_TIMEOUT_SECONDS: float = 5.0
 #: 说明元素状态不对，多试只会把一次失败拖成几十秒的空转（历史实测：3 次触发
 #: × 30s 超时 ≈ 120s/次失败）。
 _MAX_TRIGGER_RETRIES = 1
+
+#: 触发元素诊断脚本的 in-page 上限（秒）：页面冻结时 evaluate 不返回，自己收口。
+#: 诊断只读、失败即降级为一条带 error 的日志，**不参与任何重试 / 失败判定**。
+_DIAGNOSTIC_TIMEOUT_SECONDS: float = 1.0
+
+#: 触发元素的只读诊断脚本（站点无关）：只看 DOM 属性与布局，不改页面状态。
+#: 返回值在 Python 侧立刻转成值对象，供动作日志排查「选择器到底命中了谁」。
+_ELEMENT_DIAGNOSTIC_SCRIPT = r"""
+(el) => {
+  const clip = (value, limit) => {
+    const s = value == null ? '' : String(value);
+    return s.length > limit ? s.slice(0, limit) + '…' : s;
+  };
+  const classes = (node) => {
+    const raw = node && node.className;
+    return typeof raw === 'string' ? clip(raw.trim().replace(/\s+/g, '.'), 120) : '';
+  };
+  const box = el.getBoundingClientRect();
+  const cx = box.left + box.width / 2;
+  const cy = box.top + box.height / 2;
+  let hit = null;
+  try {
+    const node = document.elementFromPoint(cx, cy);
+    if (node) {
+      hit = {
+        tag: node.tagName || '',
+        elementId: node.id ? '#' + node.id : '',
+        cls: classes(node),
+        text: clip(node.textContent, 120),
+      };
+    }
+  } catch (e) {
+    hit = { error: String(e) };
+  }
+  return {
+    tag: el.tagName || '',
+    elementId: el.id ? '#' + el.id : '',
+    cls: classes(el),
+    text: clip(el.textContent, 300),
+    html: clip(el.outerHTML, 800),
+    disabled: 'disabled' in el ? Boolean(el.disabled) : null,
+    rect: [box.x, box.y, box.width, box.height],
+    center: [cx, cy],
+    hit: hit,
+  };
+}
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _HitElement:
+    """中心点实际命中元素的描述（纯诊断值对象）。"""
+
+    tag: str = ""
+    element_id: str = ""
+    classes: str = ""
+    text: str = ""
+    error: str | None = None
+
+    @classmethod
+    def of(cls, raw: Any) -> _HitElement:
+        """唯一边界转换：``elementFromPoint`` 的 JS 返回 → 值对象。"""
+        if not isinstance(raw, dict):
+            return cls(error="返回格式异常")
+        if raw.get("error"):
+            return cls(error=str(raw["error"])[:200])
+        return cls(
+            tag=str(raw.get("tag") or ""),
+            element_id=str(raw.get("elementId") or ""),
+            classes=str(raw.get("cls") or ""),
+            text=str(raw.get("text") or ""),
+        )
+
+    def describe(self) -> str:
+        """单行可读描述（写进日志 / 动作结果）。"""
+        if self.error:
+            return f"<读取失败: {self.error}>"
+        if not self.tag and not self.element_id:
+            return "<中心点无元素>"
+        suffix = f".{self.classes}" if self.classes else ""
+        return f"{self.tag}{self.element_id}{suffix} 文本={self.text!r}"
+
+
+@dataclass(frozen=True, slots=True)
+class _ElementSnapshot:
+    """触发元素的只读诊断快照（只写日志，不参与动作判定）。"""
+
+    selector: str
+    count: int
+    phase: str
+    attempt: int
+    tag: str = ""
+    element_id: str = ""
+    classes: str = ""
+    text: str = ""
+    outer_html: str = ""
+    disabled: bool | None = None
+    rect: tuple[float, float, float, float] | None = None
+    center: tuple[float, float] | None = None
+    hit: _HitElement | None = None
+    error: str | None = None
+
+    @classmethod
+    def of(
+        cls, *, selector: str, count: int, phase: str, attempt: int, raw: Any
+    ) -> _ElementSnapshot:
+        """唯一边界转换：``locator.evaluate`` 的 JS 返回 → 值对象。"""
+        base = cls(selector=selector, count=count, phase=phase, attempt=attempt)
+        if not isinstance(raw, dict):
+            return replace(base, error="evaluate 返回格式异常")
+        try:
+            rect_raw = raw.get("rect") or []
+            center_raw = raw.get("center") or []
+            rect = (
+                (
+                    float(rect_raw[0]),
+                    float(rect_raw[1]),
+                    float(rect_raw[2]),
+                    float(rect_raw[3]),
+                )
+                if len(rect_raw) >= 4
+                else None
+            )
+            center = (
+                (float(center_raw[0]), float(center_raw[1]))
+                if len(center_raw) >= 2
+                else None
+            )
+            disabled_raw = raw.get("disabled")
+            return replace(
+                base,
+                tag=str(raw.get("tag") or ""),
+                element_id=str(raw.get("elementId") or ""),
+                classes=str(raw.get("cls") or ""),
+                text=str(raw.get("text") or ""),
+                outer_html=str(raw.get("html") or ""),
+                disabled=None if disabled_raw is None else bool(disabled_raw),
+                rect=rect,
+                center=center,
+                hit=_HitElement.of(raw.get("hit")),
+            )
+        except (TypeError, ValueError) as exc:
+            return replace(base, error=f"字段解析失败: {exc}")
+
+    def describe(self) -> str:
+        """单行可读描述（写进 logger 与 ActionResult.logs）。"""
+        loc = self.tag + self.element_id + (f".{self.classes}" if self.classes else "")
+        rect = (
+            f"x={self.rect[0]:.1f} y={self.rect[1]:.1f} "
+            f"w={self.rect[2]:.1f} h={self.rect[3]:.1f}"
+            if self.rect
+            else "<无>"
+        )
+        center = (
+            f"({self.center[0]:.1f},{self.center[1]:.1f})" if self.center else "<无>"
+        )
+        disabled = "未知" if self.disabled is None else str(self.disabled).lower()
+        hit = self.hit.describe() if self.hit else "<无>"
+        suffix = f"; 诊断失败={self.error}" if self.error else ""
+        return (
+            f"触发元素诊断 第{self.attempt}次 {self.phase}: "
+            f"选择器={self.selector} 命中数={self.count} 元素={loc or '<无>'} "
+            f"文本={self.text!r} outerHTML={self.outer_html!r} disabled={disabled} "
+            f"boundingClientRect=[{rect}] 中心点={center} "
+            f"elementFromPoint={hit}{suffix}"
+        )
+
+
+async def _collect_element_snapshot(
+    target: LocatorTarget, *, phase: str, attempt: int
+) -> _ElementSnapshot:
+    """只读采集触发元素诊断；任何异常都降级成带 error 的快照，绝不影响判定。"""
+    selector, count = target.description, target.count
+    try:
+        task = asyncio.ensure_future(
+            target.locator.evaluate(_ELEMENT_DIAGNOSTIC_SCRIPT)
+        )
+        if not await wait_bounded(task, _DIAGNOSTIC_TIMEOUT_SECONDS):
+            return _ElementSnapshot(
+                selector=selector,
+                count=count,
+                phase=phase,
+                attempt=attempt,
+                error=f"evaluate 超过 {_DIAGNOSTIC_TIMEOUT_SECONDS:.1f}s 已弃管",
+            )
+        raw = await task
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 纯诊断，不能影响点击 / 等响应
+        return _ElementSnapshot(
+            selector=selector,
+            count=count,
+            phase=phase,
+            attempt=attempt,
+            error=f"{type(exc).__name__}: {str(exc)[:200]}",
+        )
+    return _ElementSnapshot.of(
+        selector=selector, count=count, phase=phase, attempt=attempt, raw=raw
+    )
+
+
+def _record_diagnostic(diag_logs: list[str], line: str) -> None:
+    """诊断行同时进 logger 与 ActionResult.logs（最终落 actionlogrecord.logs）。"""
+    diag_logs.append(line)
+    logger.info(f"[WaitForResponseAction] {line}")
+
+
+def _record_dispatch(exc: BaseException, diag_logs: list[str]) -> None:
+    """把点击异常上附着的鼠标事件诊断（若有）写进动作日志。"""
+    probe = dispatch_probe_of_error(exc)
+    if probe is not None:
+        _record_diagnostic(diag_logs, probe.describe())
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -168,9 +384,18 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
         trigger_guard = ClickGuardConfig(
             timeout_ms=float(params.trigger_timeout),
             stall_policy=params.trigger_frame_stall_policy,
+            # 纯诊断：统计点击前后鼠标事件；不参与 force / 重试 / 失败判定
+            dispatch_probe=True,
         )
         trigger_options = ClickOptions(force=False)
         response = None
+        diag_logs: list[str] = []
+
+        def _fail_action(
+            error: str, logs: list[str] | None = None
+        ) -> ActionResult[WaitForResponseResult]:
+            """失败出口统一带上已采集的诊断日志（不改变 error 与重试策略）。"""
+            return self._fail(start_time, error=error, logs=[*(logs or []), *diag_logs])
 
         for attempt in range(1, max_attempts + 1):
             trigger_done = False
@@ -209,8 +434,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 logger.warning(
                                     f"[WaitForResponseAction] 触发元素解析超出预算: {trigger_desc}"
                                 )
-                                return self._fail(
-                                    start_time,
+                                return _fail_action(
                                     error=(
                                         f"触发点击失败（element_unresponsive，"
                                         f"{params.trigger_timeout:.0f}ms + 宽限内解析无响应，"
@@ -219,12 +443,15 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                     logs=["元素解析超时，已放弃等待（页面疑似冻结）"],
                                 )
                             target = await resolve_task
+                            before_snapshot = await _collect_element_snapshot(
+                                target, phase="点击前", attempt=attempt
+                            )
+                            _record_diagnostic(diag_logs, before_snapshot.describe())
                         except LocatorNotFoundError as exc:
                             logger.warning(
                                 f"[WaitForResponseAction] 触发元素未命中: {trigger_desc}"
                             )
-                            return self._fail(
-                                start_time,
+                            return _fail_action(
                                 error=(
                                     f"触发点击失败（{ElementFailureKindEnum.NOT_FOUND.value}，"
                                     f"{params.trigger_timeout:.0f}ms 内没有命中元素）: "
@@ -237,8 +464,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 f"[WaitForResponseAction] 触发元素不可操作"
                                 f"（{exc.kind.value}）: {trigger_desc}"
                             )
-                            return self._fail(
-                                start_time,
+                            return _fail_action(
                                 error=(
                                     f"触发点击失败（{exc.kind.value}，未等待，即时状态判定）: "
                                     f"定位器={trigger_desc}"
@@ -247,22 +473,30 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                             )
 
                         try:
-                            await guarded_click(
+                            outcome = await guarded_click(
                                 self.page,
                                 target.locator,
                                 trigger_options,
                                 trigger_guard,
                             )
                         except PageFrameStalledError as exc:
+                            _record_dispatch(exc, diag_logs)
                             logger.warning(
                                 f"[WaitForResponseAction] 触发点击未产帧: {trigger_desc}"
                             )
-                            return self._fail(start_time, error=str(exc), logs=[str(exc)])
+                            return _fail_action(error=str(exc), logs=[str(exc)])
                         except ClickTimeoutError as exc:
+                            _record_dispatch(exc, diag_logs)
                             logger.warning(
                                 f"[WaitForResponseAction] 触发点击失败: {trigger_desc}"
                             )
-                            return self._fail(start_time, error=str(exc), logs=[str(exc)])
+                            return _fail_action(error=str(exc), logs=[str(exc)])
+                        if outcome.dispatch is not None:
+                            _record_diagnostic(diag_logs, outcome.dispatch.describe())
+                        after_snapshot = await _collect_element_snapshot(
+                            target, phase="点击后", attempt=attempt
+                        )
+                        _record_diagnostic(diag_logs, after_snapshot.describe())
                         trigger_done = True
                     # 等响应本身也必须「有界 + 弃管」：驱动侧卡死时 event.value
                     # 永不返回（实测 4.5 分钟零日志），而这一层不能靠外层通用上限
@@ -274,8 +508,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                             f"[WaitForResponseAction] 等待响应无响应，已弃管: "
                             f"pattern={params.url_pattern} 预算={wait_budget:.1f}s"
                         )
-                        return self._fail(
-                            start_time,
+                        return _fail_action(
                             error=(
                                 f"等待响应超时（{params.timeout}ms + 宽限内无匹配响应，"
                                 f"页面/网络疑似冻结）: pattern={params.url_pattern} "
@@ -298,8 +531,8 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                         f"[WaitForResponseAction] 触发点击超时（{kind.value}）: "
                         f"定位器={trigger_desc}"
                     )
-                    return self._fail(
-                        start_time,
+                    _record_dispatch(exc, diag_logs)
+                    return _fail_action(
                         error=(
                             f"触发点击失败（{kind.value}，"
                             f"{params.trigger_timeout:.0f}ms 内元素不可点击）: "
@@ -321,8 +554,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     f"pattern_type={params.pattern_type} method={expected_method} "
                     f"trigger={trigger_desc} attempts={attempt}"
                 )
-                return self._fail(
-                    start_time,
+                return _fail_action(
                     error=(
                         f"等待响应超时（{params.timeout}ms 内没有匹配的响应，"
                         f"已点击 {attempt} 次）: "
@@ -340,11 +572,9 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     f"[WaitForResponseAction] 触发点击失败（{kind.value}）: "
                     f"定位器={trigger_desc}"
                 )
-                return self._fail(
-                    start_time,
-                    error=(
-                        f"触发点击失败（{kind.value}）: 定位器={trigger_desc}"
-                    ),
+                _record_dispatch(exc, diag_logs)
+                return _fail_action(
+                    error=f"触发点击失败（{kind.value}）: 定位器={trigger_desc}",
                     logs=[str(exc)],
                 )
 

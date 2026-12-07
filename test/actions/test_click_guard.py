@@ -166,6 +166,40 @@ class TestGuardedClick:
         assert await self.page.evaluate("window.__clicked") == 1
 
     @pytest.mark.asyncio(loop_scope="session")
+    async def test_dispatch_probe_is_diagnostic_only(self):
+        """开启后能读到点击前后的鼠标事件计数，但不改变 force / 点击次数"""
+        await self._load(_STATIC_BUTTON_HTML)
+
+        outcome = await guarded_click(
+            self.page,
+            self.page.locator("#go"),
+            ClickOptions(),
+            ClickGuardConfig(timeout_ms=5000, dispatch_probe=True),
+        )
+
+        assert outcome.forced is False
+        assert outcome.dispatch is not None
+        assert outcome.dispatch.before is not None
+        assert outcome.dispatch.after is not None
+        assert outcome.dispatch.dispatched is True
+        assert "派发状态=已派发" in outcome.dispatch.describe()
+        assert await self.page.evaluate("window.__clicked") == 1
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_dispatch_probe_default_off(self):
+        """默认不挂载诊断，避免给所有点击都加两次 evaluate"""
+        await self._load(_STATIC_BUTTON_HTML)
+
+        outcome = await guarded_click(
+            self.page,
+            self.page.locator("#go"),
+            ClickOptions(),
+            ClickGuardConfig(timeout_ms=5000),
+        )
+
+        assert outcome.dispatch is None
+
+    @pytest.mark.asyncio(loop_scope="session")
     async def test_frame_probe_is_cached_per_page(self, stalled_probe):
         """同一页面一个 TTL 窗口内只探测一次（不给每次点击加探测开销）"""
         await self._load(_STATIC_BUTTON_HTML)

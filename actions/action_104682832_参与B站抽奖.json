@@ -2497,7 +2497,15 @@
                                 "reply_ok",
                                 "reply_url",
                                 "reply_body"
-                              ]
+                              ],
+                              "log": {
+                                "enabled": true,
+                                "record_params": true,
+                                "record_result": true,
+                                "record_variables": true,
+                                "only_on_error": false,
+                                "max_payload_length": 20000
+                              }
                             },
                             {
                               "params": {
@@ -2664,7 +2672,15 @@
                                       "reply_ok",
                                       "reply_url",
                                       "reply_body"
-                                    ]
+                                    ],
+                                    "log": {
+                                      "enabled": true,
+                                      "record_params": true,
+                                      "record_result": true,
+                                      "record_variables": true,
+                                      "only_on_error": false,
+                                      "max_payload_length": 20000
+                                    }
                                   },
                                   {
                                     "params": {
@@ -2831,7 +2847,15 @@
                                             "reply_ok",
                                             "reply_url",
                                             "reply_body"
-                                          ]
+                                          ],
+                                          "log": {
+                                            "enabled": true,
+                                            "record_params": true,
+                                            "record_result": true,
+                                            "record_variables": true,
+                                            "only_on_error": false,
+                                            "max_payload_length": 20000
+                                          }
                                         },
                                         {
                                           "params": {

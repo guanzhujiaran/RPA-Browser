@@ -7,14 +7,16 @@ Playwright 的可操作性轮询（元素是否 visible / stable / 可命中）�
 可能完全不触发，"等元素稳定" 就永远等不到结论——日志里还看不出原因（看到的是
 "点击很慢"，不是"页面没渲染"）。
 
-本模块只做三件**通用**的事，不含任何站点 / 选择器 / 业务分支：
+本模块只做四件**通用**的事，不含任何站点 / 选择器 / 业务分支：
 
 1. **点击前**用不依赖 rAF 的帧探测（``setTimeout`` 收尾）判断页面是否产帧，
    结果按页缓存 TTL（首帧代价 300ms，之后一个 TTL 窗口内不再探测）；
 2. 确认「未产帧」后按策略收口：``force``（跳过 actionability，rAF 无关）或
    ``fail``（直接判失败），并把 ``page_frame_stalled`` 写进日志与错误信息；
 3. 给元素解析阶段一个「配置 timeout + 宽限」的预算（``resolve_budget_seconds``），
-   避免页面冻结时 ``wait_for`` / ``is_visible`` 这类 in-page 调用静默挂死。
+   避免页面冻结时 ``wait_for`` / ``is_visible`` 这类 in-page 调用静默挂死；
+4. 可选地在点击前后统计 ``pointerdown`` / ``mousedown`` / ``click`` 事件，
+   **纯诊断**：只写日志与动作结果，既不触发 ``force``，也不影响重试 / 失败判定。
 
 **这里不设点击墙钟上限**：各点击步骤本身的耗时由动作配置的 ``timeout`` 与元素解析
 预算约束，整条动作挂死由动作层（``BaseAction`` 的统一墙钟兜底）收口。原先再加一层
@@ -27,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from loguru import logger
@@ -56,6 +58,160 @@ def resolve_budget_seconds(timeout_ms: float | None) -> float | None:
     if timeout_ms is None or timeout_ms <= 0:
         return None
     return timeout_ms / 1000.0 + RESOLVE_GRACE_SECONDS
+
+
+#: 鼠标事件计数脚本：挂在目标 frame 的 ``window`` 捕获阶段（站点无关）。
+#:
+#: 每次点击前都重新注册监听：``document.open/write`` 会清空旧监听但保留 window
+#: 自定义属性，只重装才能避免「属性还在、监听已没」的假零计数；同一函数 + 同一
+#: 捕获标记重复 ``addEventListener`` 按 DOM 规范幂等。
+_ARM_DISPATCH_PROBE_SCRIPT = """
+() => {
+  const win = window;
+  if (!win.__rpaClickDispatch) {
+    win.__rpaClickDispatch = { pointerdown: 0, mousedown: 0, click: 0 };
+  }
+  const state = win.__rpaClickDispatch;
+  if (!state.handlers) {
+    state.handlers = {
+      pointerdown: () => { state.pointerdown += 1; },
+      mousedown: () => { state.mousedown += 1; },
+      click: () => { state.click += 1; },
+    };
+  }
+  win.addEventListener("pointerdown", state.handlers.pointerdown, true);
+  win.addEventListener("mousedown", state.handlers.mousedown, true);
+  win.addEventListener("click", state.handlers.click, true);
+  return {
+    pointerdown: state.pointerdown,
+    mousedown: state.mousedown,
+    click: state.click,
+  };
+}
+"""
+
+#: 回读鼠标事件计数；计数状态丢失（新窗口）时返回 null，诊断结果为「未知」。
+_READ_DISPATCH_PROBE_SCRIPT = """
+() => {
+  const state = window.__rpaClickDispatch;
+  if (!state) return null;
+  return {
+    pointerdown: state.pointerdown,
+    mousedown: state.mousedown,
+    click: state.click,
+  };
+}
+"""
+
+#: 挂载 / 回读诊断脚本的墙钟上限（秒）：页面冻结时 ``evaluate`` 同样不会返回。
+_DISPATCH_PROBE_TIMEOUT_SECONDS: float = 1.0
+
+#: 挂到异常上、供动作层写入 ``ActionResult.logs`` 的诊断快照属性名。
+_DISPATCH_PROBE_ATTR = "_rpa_dispatch_probe"
+
+
+@dataclass(frozen=True, slots=True)
+class MouseEventCounts:
+    """一次点击前后的鼠标事件计数（纯诊断值对象）。"""
+
+    pointerdown: int = 0
+    mousedown: int = 0
+    click: int = 0
+
+    @classmethod
+    def of(cls, raw: Any) -> MouseEventCounts | None:
+        """边界转换：``locator.evaluate`` 返回的 JS 对象 → 值对象；无法解析返回 None。"""
+        if not isinstance(raw, dict):  # 唯一边界转换点：JS → Python
+            return None
+        try:
+            return cls(
+                pointerdown=max(0, int(raw.get("pointerdown", 0))),
+                mousedown=max(0, int(raw.get("mousedown", 0))),
+                click=max(0, int(raw.get("click", 0))),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def total(self) -> int:
+        """三类事件计数之和（仅用于判断本次点击有没有产生输入事件）。"""
+        return self.pointerdown + self.mousedown + self.click
+
+    def describe(self) -> str:
+        return (
+            f"pointerdown={self.pointerdown} mousedown={self.mousedown} "
+            f"click={self.click} total={self.total}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ClickDispatchProbe:
+    """点击前后鼠标事件计数的诊断快照；不参与 force / 重试 / 失败判定。"""
+
+    before: MouseEventCounts | None = None
+    after: MouseEventCounts | None = None
+    error: str | None = None
+
+    @classmethod
+    def empty(cls, error: str | None = None) -> ClickDispatchProbe:
+        """计数不可用时的空快照（保留失败原因，便于排查诊断本身为何没工作）。"""
+        return cls(error=error)
+
+    @property
+    def delta(self) -> MouseEventCounts | None:
+        """点击前后计数差值；任一侧未采集到时为 None。"""
+        if self.before is None or self.after is None:
+            return None
+        return MouseEventCounts(
+            pointerdown=self.after.pointerdown - self.before.pointerdown,
+            mousedown=self.after.mousedown - self.before.mousedown,
+            click=self.after.click - self.before.click,
+        )
+
+    @property
+    def dispatched(self) -> bool | None:
+        """是否观察到鼠标事件：True=已派发，False=未派发，None=无法判定。"""
+        delta = self.delta
+        return None if delta is None else delta.total > 0
+
+    def describe(self) -> str:
+        before = self.before.describe() if self.before else "<未采集>"
+        after = self.after.describe() if self.after else "<未采集>"
+        delta = self.delta.describe() if self.delta else "<无法计算>"
+        state = self.dispatched
+        state_text = "未知" if state is None else ("已派发" if state else "未派发")
+        suffix = f"; 诊断异常={self.error}" if self.error else ""
+        return (
+            f"鼠标事件诊断: 点击前[{before}] 点击后[{after}] 增量[{delta}] "
+            f"派发状态={state_text}{suffix}"
+        )
+
+
+def dispatch_probe_of_error(exc: BaseException) -> ClickDispatchProbe | None:
+    """读取异常上附着的诊断快照（动作层写 ``ActionResult.logs`` 用）。"""
+    probe = getattr(exc, _DISPATCH_PROBE_ATTR, None)
+    return probe if isinstance(probe, ClickDispatchProbe) else None
+
+
+def _attach_dispatch_probe(exc: BaseException, probe: ClickDispatchProbe) -> None:
+    """把诊断快照挂到异常上，绝不改变异常本身的类型与语义。"""
+    with contextlib.suppress(Exception):
+        setattr(exc, _DISPATCH_PROBE_ATTR, probe)
+
+
+async def _read_dispatch_counts(target: Locator, script: str) -> MouseEventCounts | None:
+    """执行诊断脚本并转成值对象；任何失败都降级为 None（不影响点击本身）。"""
+    try:
+        task = asyncio.ensure_future(target.evaluate(script))
+        if not await wait_bounded(task, _DISPATCH_PROBE_TIMEOUT_SECONDS):
+            logger.debug("[ClickGuard] 鼠标事件诊断 evaluate 超时（忽略）")
+            return None
+        return MouseEventCounts.of(await task)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 纯诊断，不能影响点击
+        logger.debug(f"[ClickGuard] 鼠标事件诊断不可用（忽略）: {exc}")
+        return None
 
 
 class ClickTimeoutError(RuntimeError):
@@ -139,12 +295,15 @@ class ClickGuardConfig:
         frame_probe_ttl_seconds: 帧探测结果的有效期（秒）：一个页面在一个 TTL
             窗口内只探测一次，避免给每次点击都加 300ms。
         stall_policy: 确认未产帧后的策略。
+        dispatch_probe: 是否在点击前后采集鼠标事件计数。**纯诊断**，不参与
+            force / 重试 / 失败判定；默认关闭，避免给所有点击都加两次 evaluate。
     """
 
     timeout_ms: float = 30000.0
     frame_probe_window_ms: float = 300.0
     frame_probe_ttl_seconds: float = 30.0
     stall_policy: FrameStallPolicyEnum = FrameStallPolicyEnum.FORCE
+    dispatch_probe: bool = False
 
     def describe(self) -> str:
         return f"timeout={self.timeout_ms:.0f}ms"
@@ -157,6 +316,8 @@ class ClickGuardOutcome:
     elapsed_seconds: float = 0.0
     forced: bool = False
     frame_progress: FrameProgress | None = None
+    #: 鼠标事件计数诊断快照；``None`` 表示未开启 / 不可用（不影响点击结果）。
+    dispatch: ClickDispatchProbe | None = None
 
 
 @dataclass(frozen=True)
@@ -251,11 +412,13 @@ async def guarded_click(
         double: 是否双击。
 
     Returns:
-        :class:`ClickGuardOutcome`（是否因未产帧改走 ``force``、耗时、帧探测结果）。
+        :class:`ClickGuardOutcome`（是否因未产帧改走 ``force``、耗时、帧探测结果、
+        可选的鼠标事件诊断快照）。诊断结果只供日志使用，不影响任何策略判定。
 
     Raises:
         PageFrameStalledError: 确认未产帧且策略为 ``fail``。
-        playwright TimeoutError / Error: 原样透传，由动作层按类型收纳。
+        playwright TimeoutError / Error: 原样透传，由动作层按类型收纳（异常上会
+            附上鼠标事件诊断快照，供动作层写入 ``ActionResult.logs``）。
     """
     started = time.monotonic()
 
@@ -282,27 +445,62 @@ async def guarded_click(
                 )
             frame_stall_force = True
 
-    await options.run(
-        locator,
-        timeout_ms=config.timeout_ms or None,
-        force=True if frame_stall_force else None,
-        double=double,
-    )
+    # 诊断计数：必须在点击之前挂基线；trial 只做检查，挂了也观察不到真实点击。
+    dispatch: ClickDispatchProbe | None = None
+    if config.dispatch_probe and not options.trial:
+        dispatch = ClickDispatchProbe(
+            before=await _read_dispatch_counts(locator, _ARM_DISPATCH_PROBE_SCRIPT)
+        )
+
+    try:
+        await options.run(
+            locator,
+            timeout_ms=config.timeout_ms or None,
+            force=True if frame_stall_force else None,
+            double=double,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 只补诊断，异常原样透传
+        if dispatch is not None:
+            dispatch = replace(
+                dispatch,
+                after=await _read_dispatch_counts(locator, _READ_DISPATCH_PROBE_SCRIPT),
+            )
+            _log_dispatch(dispatch)
+            _attach_dispatch_probe(exc, dispatch)
+        raise
+
+    if dispatch is not None:
+        dispatch = replace(
+            dispatch,
+            after=await _read_dispatch_counts(locator, _READ_DISPATCH_PROBE_SCRIPT),
+        )
+        _log_dispatch(dispatch)
     return ClickGuardOutcome(
         elapsed_seconds=time.monotonic() - started,
         forced=frame_stall_force,
         frame_progress=progress,
+        dispatch=dispatch,
     )
+
+
+def _log_dispatch(probe: ClickDispatchProbe) -> None:
+    """诊断快照统一落 logger；动作层可再把它写进 ``ActionResult.logs``。"""
+    logger.info(f"[ClickGuard] {probe.describe()}")
 
 
 __all__ = [
     "FRAME_STALLED_MARKER",
     "RESOLVE_GRACE_SECONDS",
+    "ClickDispatchProbe",
     "ClickTimeoutError",
     "ClickGuardConfig",
     "ClickGuardOutcome",
     "ClickOptions",
+    "MouseEventCounts",
     "PageFrameStalledError",
+    "dispatch_probe_of_error",
     "guarded_click",
     "invalidate_frame_state",
     "resolve_budget_seconds",
