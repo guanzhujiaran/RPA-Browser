@@ -348,6 +348,20 @@ class InvalidSignRewardConfigException(BaseException):
         self.msg = self.msg.format(detail=detail)
 
 
+class SignRewardConfigWriteException(BaseException):
+    """签到奖励配置文件写入失败（目录不可写 / 路径被挂载成目录等）
+
+    属真正的服务端故障（配置已无法落地），用 500 承载并触发告警；
+    msg 显式给出文件路径与失败原因，便于运维直接定位挂载 / 权限问题。
+    """
+
+    code = ResponseCode.INTERNAL_ERROR
+    msg = "签到奖励配置保存失败: {detail}"
+
+    def __init__(self, detail: str):
+        self.msg = self.msg.format(detail=detail)
+
+
 class InvalidParamException(BaseException):
     """通用请求参数非法（复用 ``ResponseCode.INVALID_PARAM``）。
 

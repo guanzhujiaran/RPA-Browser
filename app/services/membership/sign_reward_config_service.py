@@ -18,6 +18,9 @@ from loguru import logger
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
+from app.models.common.exceptions.base_exception import (
+    SignRewardConfigWriteException,
+)
 
 # 配置文件路径（app/data/sign_in_rewards.json）
 CONFIG_FILE = Path(__file__).parent.parent.parent / "data" / "sign_in_rewards.json"
@@ -131,6 +134,16 @@ class SignRewardConfigService:
         if not path.exists():
             logger.info(f"[SignReward] 配置文件不存在，写入默认配置: {path}")
             await cls.save_config(build_default_config())
+            # 写完不直接返回：继续走下面的读取分支，让缓存 / mtime / 「配置已加载」
+            # 日志与「文件已存在」路径保持完全一致（首次启动也能看到加载日志）。
+
+        if not path.is_file():
+            # 典型成因：容器里对单个文件做 bind mount，而宿主机文件不存在时
+            # Docker 会把挂载点建成目录；此时读 / 写都会失败，必须给出可操作的日志。
+            logger.error(
+                f"[SignReward] 配置路径不是普通文件，无法读取: {path}；本次使用内置默认配置"
+                "（若在容器内，请删除该目录并改为挂载 app/data 目录）"
+            )
             return build_default_config()
 
         mtime = path.stat().st_mtime
@@ -155,10 +168,23 @@ class SignRewardConfigService:
 
     @classmethod
     async def save_config(cls, config: SignRewardConfig) -> None:
-        """覆盖保存配置（下次读取即生效）"""
-        cls.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        async with aiofiles.open(cls.CONFIG_FILE, "w", encoding="utf-8") as f:
-            await f.write(config.model_dump_json(indent=2, exclude_none=True))
+        """覆盖保存配置（下次读取即生效）
+
+        写入失败（目录不可写 / 目标被挂载成目录等）转成业务异常并带上路径与原因，
+        避免只抛裸 ``OSError`` 让前端只看到「保存失败」而没有任何线索。
+        """
+        path = cls.CONFIG_FILE
+        if path.exists() and not path.is_file():
+            raise SignRewardConfigWriteException(
+                f"{path} 不是普通文件（疑似容器对单文件做 bind mount 时把缺失的文件建成了目录），"
+                "请删除该目录后重启服务自动生成，或改为挂载 app/data 目录"
+            )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            async with aiofiles.open(path, "w", encoding="utf-8") as f:
+                await f.write(config.model_dump_json(indent=2, exclude_none=True))
+        except OSError as exc:
+            raise SignRewardConfigWriteException(f"{path} 写入失败: {exc}") from exc
         # 缓存置空，强制下次按新文件重载
         cls._cache = None
         cls._cache_mtime = None

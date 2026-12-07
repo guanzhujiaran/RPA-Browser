@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import time
@@ -44,6 +45,7 @@ from app.models.database.log.models import (
 )
 from app.models.execution.action_params import ActionLogOption
 from app.models.execution.action_params import is_composite_action_id
+from app.services.execution.click_guard import wait_bounded
 from app.services.execution.crud_service import action_crud_svr, action_log_crud_svr
 
 
