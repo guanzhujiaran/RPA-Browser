@@ -230,11 +230,12 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     default_proxy_server: str = (
         ""  # 只要ip加端口就行,别加协议,httpx的all会自动处理,类似127.0.0.1:3128
     )
-    # 代理绕过列表（服务端兜底）：逗号或分号分隔的 host 规则，命中的主机直连、不走代理，
-    # 例如 "*.bilibili.com,127.0.0.1"。单个浏览器的绕过列表由用户自己配置
-    # （userbrowserinfo.proxy_bypass），本项只在浏览器未配置时兜底。
+    # 代理绕过列表（服务端兜底）：逗号或分号分隔的 host 规则，命中的主机直连、不走代理。
+    # 单个浏览器的绕过列表由用户自己配置（userbrowserinfo.proxy_bypass），本项只在浏览器未配置时兜底。
+    # 默认绕过 B 站风控指纹域名：hdaa.shuzilm.cn 只有 A 记录，IPv6 代理池无法拨通，
+    # 取不到指纹时发布按钮会静默放弃提交（评论失败且页面上没有 captcha）。
     # 与 default_proxy_server 同口径：只做运行时兜底，绝不落库（随部署环境变化）。
-    browser_proxy_bypass: str = ""
+    browser_proxy_bypass: str = "*.shuzilm.cn"
 
     # ==================== browser_id（短雪花 ID，分钟步进）====================
     # 对外发布 ID 统一收敛到 bili_common 的分钟级短雪花（见规则 snowflake-id.mdc）：
