@@ -318,9 +318,10 @@ class TestWaitForResponseAction:
             "disabled=false",
             "boundingClientRect=",
             "中心点=",
-            "elementFromPoint=",
+            "命中元素(穿透shadow)=",
             "鼠标事件诊断",
             "派发状态=已派发",
+            "down/up目标一致=",
         ):
             assert needle in joined, f"logs 缺少 {needle}: {joined}"
 
@@ -378,6 +379,91 @@ class TestWaitForResponseAction:
 
         assert result.success
         assert result.data.response_status == 202
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_trigger_dispatch_event_recovers_when_down_up_split(self):
+        """按下瞬间元素被重排带走（mouseup 落到别处 → 没有 click）：
+        trigger_dispatch_event=true 时改用事件派发兜底，请求仍能发出。"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            """
+            <button id="go">发布</button>
+            <script>
+              const go = document.getElementById('go');
+              // 模拟长文页点击瞬间的懒加载重排：按下后按钮立刻上移
+              go.addEventListener('pointerdown', () => {
+                go.style.transform = 'translateY(-260px)';
+              });
+              go.addEventListener('click', () => {
+                fetch('https://mock.local/api/ping', { method: 'POST' });
+              });
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=3000,
+                trigger_dispatch_event=True,
+                timeout=2000,
+            ),
+        )
+        result = await action.execute()
+
+        assert result.success
+        # 同页面不开兜底会失败（见下一个用例），因此这里成功本身就证明走了事件派发
+        assert result.data.response_status == 202
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_trigger_without_dispatch_event_keeps_failing_on_split(self):
+        """同一页面不开兜底：保持旧行为（点击报成功但请求没发出）"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            """
+            <button id="go">发布</button>
+            <script>
+              const go = document.getElementById('go');
+              go.addEventListener('pointerdown', () => {
+                go.style.transform = 'translateY(-260px)';
+              });
+              go.addEventListener('click', () => {
+                fetch('https://mock.local/api/ping', { method: 'POST' });
+              });
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=3000,
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        joined = "\n".join(result.logs)
+        assert "down/up目标一致=否" in joined, joined
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_trigger_retries_exhausted_reports_attempts(self):

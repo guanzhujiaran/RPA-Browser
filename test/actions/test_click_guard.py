@@ -28,11 +28,14 @@ from app.models.execution.enums import FrameStallPolicyEnum
 from app.services.RPA_browser.session.page_health import FrameProgress, probe_frame_progress
 from app.services.execution import click_guard
 from app.services.execution.click_guard import (
+    ClickDispatchProbe,
     ClickGuardConfig,
     ClickOptions,
+    MouseEventCounts,
     PageFrameStalledError,
     guarded_click,
     invalidate_frame_state,
+    stabilize_target,
 )
 
 #: 位置持续变化 → Playwright 的「元素是否 stable」永远满足不了
@@ -49,6 +52,19 @@ _MOVING_BUTTON_HTML = """
 _STATIC_BUTTON_HTML = """
 <html><body>
   <button id="go" onclick="window.__clicked = (window.__clicked || 0) + 1">go</button>
+</body></html>
+"""
+
+#: 目标按钮在 open shadow root 内部（``document.elementFromPoint`` 只能看到宿主）
+_SHADOW_BUTTON_HTML = """
+<html><body>
+  <comment-box id="host"></comment-box>
+  <script>
+    const host = document.getElementById('host');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<style>button { width: 120px; height: 40px; }</style>'
+      + '<button id="pub" onclick="window.__clicked = (window.__clicked || 0) + 1">发布</button>';
+  </script>
 </body></html>
 """
 
@@ -271,6 +287,173 @@ class TestGuardedClick:
         assert outcome.frame_progress is not None
         assert outcome.frame_progress.timed_out is True
         assert await self.page.evaluate("window.__clicked") == 1
+
+
+class TestStableBox:
+    """点击前的「稳定框」探测（布局漂移会让 down/up 落到不同元素上）"""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, page: Page):
+        self.page = page
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_static_element_is_stable_after_two_reads(self):
+        await self.page.set_content(_STATIC_BUTTON_HTML)
+        started = time.monotonic()
+
+        probe = await stabilize_target(
+            self.page.locator("#go"), ClickGuardConfig()
+        )
+
+        assert probe.stable is True
+        assert probe.attempts == 2, "两次读取一致即应停止重读"
+        assert probe.drift_px == 0
+        assert time.monotonic() - started < 2.0
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_moving_element_reports_drift_and_is_bounded(self):
+        await self.page.set_content(_MOVING_BUTTON_HTML)
+
+        probe = await stabilize_target(
+            self.page.locator("#go"), ClickGuardConfig(stable_box_attempts=3)
+        )
+
+        assert probe.stable is False
+        assert probe.attempts == 3, "重读必须有界"
+        assert probe.drift_px is not None and probe.drift_px > 0
+        assert "仍在漂移" in probe.describe()
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_stable_box_disabled_by_zero_interval(self):
+        await self.page.set_content(_STATIC_BUTTON_HTML)
+
+        probe = await stabilize_target(
+            self.page.locator("#go"), ClickGuardConfig(stable_box_interval_ms=0)
+        )
+
+        assert probe.attempts == 0
+        assert probe.describe() == "点击前布局稳定性: <元素没有布局框，已跳过>"
+
+
+class TestShadowHitTest:
+    """命中诊断必须穿透 open shadow root"""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, page: Page):
+        self.page = page
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_hit_test_pierces_shadow_root(self):
+        await self.page.set_content(_SHADOW_BUTTON_HTML)
+        await self.page.evaluate("window.__clicked = 0")
+
+        # 先确认原生 elementFromPoint 只给宿主，说明这里的穿透是必要的
+        host_tag = await self.page.evaluate(
+            "document.elementFromPoint(60, 20).tagName"
+        )
+        assert host_tag == "COMMENT-BOX"
+
+        outcome = await guarded_click(
+            self.page,
+            self.page.locator("comment-box #pub"),
+            ClickOptions(),
+            ClickGuardConfig(timeout_ms=5000, dispatch_probe=True),
+        )
+
+        assert outcome.hit is not None
+        assert outcome.hit.tag == "BUTTON"
+        assert outcome.hit.shadow_depth >= 1
+        assert outcome.hit.in_target is True
+        assert "shadow深度=1" in outcome.hit.describe()
+        assert await self.page.evaluate("window.__clicked") == 1
+
+
+class TestDownUpMismatch:
+    """down/up 一致性判定（纯值对象逻辑）"""
+
+    def test_press_without_click_is_mismatch(self):
+        probe = ClickDispatchProbe(
+            before=MouseEventCounts(),
+            after=MouseEventCounts(pointerdown=1, mousedown=1, click=0),
+        )
+
+        assert probe.down_up_mismatch is True
+        assert "down/up目标一致=否" in probe.describe()
+
+    def test_click_on_ancestor_is_mismatch(self):
+        """down/up 分叉时 click 会派发到共同祖先：window 有、目标没有"""
+        probe = ClickDispatchProbe(
+            before=MouseEventCounts(),
+            after=MouseEventCounts(pointerdown=1, mousedown=1, click=1),
+        )
+
+        assert probe.down_up_mismatch is True, "click 没落在目标上就是分叉"
+        assert "click@目标=0" in probe.describe()
+
+    def test_target_click_means_down_up_on_same_element(self):
+        probe = ClickDispatchProbe(
+            before=MouseEventCounts(),
+            after=MouseEventCounts(
+                pointerdown=1, mousedown=1, click=1, target_click=1
+            ),
+        )
+
+        assert probe.down_up_mismatch is False
+        assert "down/up目标一致=是" in probe.describe()
+
+    def test_no_input_events_is_consistent(self):
+        probe = ClickDispatchProbe(before=MouseEventCounts(), after=MouseEventCounts())
+
+        assert probe.down_up_mismatch is False, "没观察到按下就不该判成不一致"
+        assert "down/up目标一致=是" in probe.describe()
+
+
+class TestDispatchEventFallback:
+    """坐标点击没有产生 click 事件时的事件派发兜底"""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, page: Page):
+        self.page = page
+
+    async def _load(self, html: str) -> None:
+        await self.page.set_content(html)
+        await self.page.evaluate("window.__clicked = 0")
+
+    @staticmethod
+    async def _no_click_dispatch(self, locator, *, timeout_ms, force=None, double=False):
+        """模拟「按下与抬起落在不同元素上」：浏览器不会合成 click 事件。"""
+        return
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_fallback_dispatches_click_when_none_observed(self, monkeypatch):
+        await self._load(_STATIC_BUTTON_HTML)
+        monkeypatch.setattr(ClickOptions, "run", self._no_click_dispatch)
+
+        outcome = await guarded_click(
+            self.page,
+            self.page.locator("#go"),
+            ClickOptions(dispatch_event=True),
+            ClickGuardConfig(timeout_ms=5000),
+        )
+
+        assert outcome.dispatch_event_used is True
+        assert any("dispatch_event" in line for line in outcome.diagnostic_lines())
+        assert await self.page.evaluate("window.__clicked") == 1
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_no_fallback_unless_enabled(self, monkeypatch):
+        await self._load(_STATIC_BUTTON_HTML)
+        monkeypatch.setattr(ClickOptions, "run", self._no_click_dispatch)
+
+        outcome = await guarded_click(
+            self.page,
+            self.page.locator("#go"),
+            ClickOptions(),
+            ClickGuardConfig(timeout_ms=5000),
+        )
+
+        assert outcome.dispatch_event_used is False
+        assert await self.page.evaluate("window.__clicked") == 0
 
 class TestClickActionGuard:
     """ClickAction 接上护栏后的行为"""

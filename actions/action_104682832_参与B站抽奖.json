@@ -2458,6 +2458,29 @@
                           "TrueBranch": [
                             {
                               "params": {
+                                "locator": {
+                                  "value": ".brt-editor:visible"
+                                },
+                                "timeout": 5000
+                              },
+                              "action_id": "scroll",
+                              "action_type": "scroll",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "state": "visible",
+                                "locator": {
+                                  "value": ".brt-editor:visible"
+                                },
+                                "timeout": 3000
+                              },
+                              "action_id": "wait",
+                              "action_type": "wait",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
                                 "state": "visible",
                                 "locator": {
                                   "value": "bili-comments #pub button.active"
@@ -2480,7 +2503,9 @@
                                 "trigger_timeout": 8000,
                                 "timeout": 8000,
                                 "trigger_retries": 1,
-                                "trigger_retry_interval": 2000
+                                "trigger_retry_interval": 2000,
+                                "trigger_frame_stall_policy": "fail",
+                                "trigger_dispatch_event": true
                               },
                               "action_id": "wait_for_response",
                               "action_type": "wait_for_response",
@@ -2645,6 +2670,29 @@
                                   },
                                   {
                                     "params": {
+                                      "locator": {
+                                        "value": ".brt-editor:visible"
+                                      },
+                                      "timeout": 5000
+                                    },
+                                    "action_id": "scroll",
+                                    "action_type": "scroll",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "state": "visible",
+                                      "locator": {
+                                        "value": ".brt-editor:visible"
+                                      },
+                                      "timeout": 3000
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
                                       "url_pattern": "**/x/v2/reply/add**",
                                       "pattern_type": "glob",
                                       "method": "POST",
@@ -2655,7 +2703,9 @@
                                       "trigger_timeout": 8000,
                                       "timeout": 8000,
                                       "trigger_retries": 1,
-                                      "trigger_retry_interval": 1500
+                                      "trigger_retry_interval": 1500,
+                                      "trigger_frame_stall_policy": "fail",
+                                      "trigger_dispatch_event": true
                                     },
                                     "action_id": "wait_for_response",
                                     "action_type": "wait_for_response",
@@ -2820,6 +2870,29 @@
                                         },
                                         {
                                           "params": {
+                                            "locator": {
+                                              "value": ".brt-editor:visible"
+                                            },
+                                            "timeout": 5000
+                                          },
+                                          "action_id": "scroll",
+                                          "action_type": "scroll",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "state": "visible",
+                                            "locator": {
+                                              "value": ".brt-editor:visible"
+                                            },
+                                            "timeout": 3000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
                                             "url_pattern": "**/x/v2/reply/add**",
                                             "pattern_type": "glob",
                                             "method": "POST",
@@ -2830,7 +2903,9 @@
                                             "trigger_timeout": 8000,
                                             "timeout": 8000,
                                             "trigger_retries": 1,
-                                            "trigger_retry_interval": 1500
+                                            "trigger_retry_interval": 1500,
+                                            "trigger_frame_stall_policy": "fail",
+                                            "trigger_dispatch_event": true
                                           },
                                           "action_id": "wait_for_response",
                                           "action_type": "wait_for_response",

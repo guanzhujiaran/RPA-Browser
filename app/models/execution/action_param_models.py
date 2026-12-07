@@ -357,6 +357,15 @@ class ClickParams(MouseActionParams):
             "避免给每次快点击都加探测开销"
         ),
     )
+    dispatch_event: bool = Field(
+        default=False,
+        description=(
+            "坐标点击没有产生 click 事件（mousedown 与 mouseup 落在不同元素上，"
+            "常见原因：点击瞬间页面懒加载重排）时，改用 "
+            "locator.dispatch_event('click') 直接派发事件兜底：不带坐标、免疫重排。"
+            "只在**没有 click 事件**时兜底，不会重复提交；默认 false"
+        ),
+    )
 
 
 class InputParams(ElementActionParams):
@@ -692,6 +701,15 @@ class WaitForResponseParams(BaseActionParams):
         description=(
             "触发点击迟迟不返回且确认「页面未产帧」时的策略，"
             "语义与 click 动作的 frame_stall_policy 一致"
+        ),
+    )
+    trigger_dispatch_event: bool = Field(
+        default=False,
+        description=(
+            "触发点击没有产生 click 事件（mousedown/mouseup 落在不同元素上）时，"
+            "改用 locator.dispatch_event('click') 派发事件兜底，语义与 click 动作的 "
+            "dispatch_event 一致。无坐标、免疫点击瞬间的布局重排；只在没有 click "
+            "事件时兜底，不会重复提交"
         ),
     )
     timeout: float = Field(

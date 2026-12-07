@@ -32,10 +32,12 @@ from app.services.execution.actions.base import (
     register_action_class,
 )
 from app.services.execution.click_guard import (
+    DEEP_ELEMENT_FROM_POINT_JS,
     ClickGuardConfig,
     ClickOptions,
     ClickTimeoutError,
     PageFrameStalledError,
+    click_diagnostics_of_error,
     dispatch_probe_of_error,
     guarded_click,
     resolve_budget_seconds,
@@ -66,11 +68,20 @@ _MAX_TRIGGER_RETRIES = 1
 
 #: 触发元素诊断脚本的 in-page 上限（秒）：页面冻结时 evaluate 不返回，自己收口。
 #: 诊断只读、失败即降级为一条带 error 的日志，**不参与任何重试 / 失败判定**。
-_DIAGNOSTIC_TIMEOUT_SECONDS: float = 1.0
+#:
+#: 点击**后**的回读单独放宽：长文页点击瞬间触发评论区 / 图片懒加载重排，
+#: ``evaluate`` 实测普遍要 1s 以上才返回，1s 会把「点击后 rect / 命中元素」这类
+#: 关键证据直接丢掉（run 34 就是这样什么都看不到）。
+_DIAGNOSTIC_TIMEOUT_SECONDS: float = 3.0
 
 #: 触发元素的只读诊断脚本（站点无关）：只看 DOM 属性与布局，不改页面状态。
 #: 返回值在 Python 侧立刻转成值对象，供动作日志排查「选择器到底命中了谁」。
-_ELEMENT_DIAGNOSTIC_SCRIPT = r"""
+#:
+#: 中心点命中用 ``deepElementFromPoint``（穿透 open shadow root）：目标按钮通常
+#: 在 ``bili-comment-box`` 的 shadowRoot 内部，``document.elementFromPoint`` 只能
+#: 返回宿主 ``BILI-COMMENTS``，完全看不出是不是点到了按钮。
+_ELEMENT_DIAGNOSTIC_TEMPLATE = (
+    r"""
 (el) => {
   const clip = (value, limit) => {
     const s = value == null ? '' : String(value);
@@ -80,18 +91,30 @@ _ELEMENT_DIAGNOSTIC_SCRIPT = r"""
     const raw = node && node.className;
     return typeof raw === 'string' ? clip(raw.trim().replace(/\s+/g, '.'), 120) : '';
   };
+"""
+    + DEEP_ELEMENT_FROM_POINT_JS
+    + r"""
   const box = el.getBoundingClientRect();
   const cx = box.left + box.width / 2;
   const cy = box.top + box.height / 2;
   let hit = null;
   try {
-    const node = document.elementFromPoint(cx, cy);
+    const found = deepElementFromPoint(cx, cy);
+    const node = found.node;
     if (node) {
+      let inTarget = null;
+      try {
+        inTarget = node === el || el.contains(node) || node.contains(el);
+      } catch (e) {
+        inTarget = null;
+      }
       hit = {
         tag: node.tagName || '',
         elementId: node.id ? '#' + node.id : '',
         cls: classes(node),
         text: clip(node.textContent, 120),
+        shadowDepth: found.depth,
+        inTarget: inTarget,
       };
     }
   } catch (e) {
@@ -110,30 +133,45 @@ _ELEMENT_DIAGNOSTIC_SCRIPT = r"""
   };
 }
 """
+)
+
+_ELEMENT_DIAGNOSTIC_SCRIPT = _ELEMENT_DIAGNOSTIC_TEMPLATE
 
 
 @dataclass(frozen=True, slots=True)
 class _HitElement:
-    """中心点实际命中元素的描述（纯诊断值对象）。"""
+    """中心点实际命中元素的描述（穿透 open shadow root，纯诊断值对象）。"""
 
     tag: str = ""
     element_id: str = ""
     classes: str = ""
     text: str = ""
+    shadow_depth: int = 0
+    in_target: bool | None = None
     error: str | None = None
 
     @classmethod
     def of(cls, raw: Any) -> _HitElement:
-        """唯一边界转换：``elementFromPoint`` 的 JS 返回 → 值对象。"""
+        """唯一边界转换：命中测试脚本的 JS 返回 → 值对象。"""
+        if raw is None:
+            # 脚本显式返回 ``hit: null``（中心点没有元素），不是读取失败
+            return cls()
         if not isinstance(raw, dict):
             return cls(error="返回格式异常")
         if raw.get("error"):
             return cls(error=str(raw["error"])[:200])
+        in_target_raw = raw.get("inTarget")
+        try:
+            shadow_depth = max(0, int(raw.get("shadowDepth") or 0))
+        except (TypeError, ValueError):
+            shadow_depth = 0
         return cls(
             tag=str(raw.get("tag") or ""),
             element_id=str(raw.get("elementId") or ""),
             classes=str(raw.get("cls") or ""),
             text=str(raw.get("text") or ""),
+            shadow_depth=shadow_depth,
+            in_target=None if in_target_raw is None else bool(in_target_raw),
         )
 
     def describe(self) -> str:
@@ -143,7 +181,13 @@ class _HitElement:
         if not self.tag and not self.element_id:
             return "<中心点无元素>"
         suffix = f".{self.classes}" if self.classes else ""
-        return f"{self.tag}{self.element_id}{suffix} 文本={self.text!r}"
+        in_target = (
+            "未知" if self.in_target is None else ("是" if self.in_target else "否")
+        )
+        return (
+            f"{self.tag}{self.element_id}{suffix} 文本={self.text!r} "
+            f"shadow深度={self.shadow_depth} 属于目标={in_target}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +271,7 @@ class _ElementSnapshot:
             f"选择器={self.selector} 命中数={self.count} 元素={loc or '<无>'} "
             f"文本={self.text!r} outerHTML={self.outer_html!r} disabled={disabled} "
             f"boundingClientRect=[{rect}] 中心点={center} "
-            f"elementFromPoint={hit}{suffix}"
+            f"命中元素(穿透shadow)={hit}{suffix}"
         )
 
 
@@ -271,7 +315,13 @@ def _record_diagnostic(diag_logs: list[str], line: str) -> None:
 
 
 def _record_dispatch(exc: BaseException, diag_logs: list[str]) -> None:
-    """把点击异常上附着的鼠标事件诊断（若有）写进动作日志。"""
+    """把点击异常上附着的诊断（布局漂移 / 命中元素 / 事件计数）写进动作日志。"""
+    diagnostics = click_diagnostics_of_error(exc)
+    if diagnostics is not None:
+        for line in diagnostics.lines():
+            _record_diagnostic(diag_logs, line)
+        return
+    # 兼容只挂了鼠标事件计数的旧异常
     probe = dispatch_probe_of_error(exc)
     if probe is not None:
         _record_diagnostic(diag_logs, probe.describe())
@@ -387,7 +437,9 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             # 纯诊断：统计点击前后鼠标事件；不参与 force / 重试 / 失败判定
             dispatch_probe=True,
         )
-        trigger_options = ClickOptions(force=False)
+        trigger_options = ClickOptions(
+            force=False, dispatch_event=params.trigger_dispatch_event
+        )
         response = None
         diag_logs: list[str] = []
 
@@ -491,8 +543,8 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 f"[WaitForResponseAction] 触发点击失败: {trigger_desc}"
                             )
                             return _fail_action(error=str(exc), logs=[str(exc)])
-                        if outcome.dispatch is not None:
-                            _record_diagnostic(diag_logs, outcome.dispatch.describe())
+                        for line in outcome.diagnostic_lines():
+                            _record_diagnostic(diag_logs, line)
                         after_snapshot = await _collect_element_snapshot(
                             target, phase="点击后", attempt=attempt
                         )

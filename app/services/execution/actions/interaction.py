@@ -46,6 +46,7 @@ from app.services.execution.click_guard import (
     ClickGuardConfig,
     ClickOptions,
     ClickTimeoutError,
+    click_diagnostics_of_error,
     guarded_click,
     resolve_budget_seconds,
     wait_bounded,
@@ -63,6 +64,12 @@ from app.services.execution.locator import (
 from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 
 from app.services.RPA_browser.session.page_health import is_crash_error, mark_crashed
+
+
+def _click_diagnostic_lines(exc: BaseException) -> list[str]:
+    """从点击异常上取诊断行（布局漂移 / 命中元素 / 鼠标事件 down-up 一致性）。"""
+    diagnostics = click_diagnostics_of_error(exc)
+    return diagnostics.lines() if diagnostics is not None else []
 
 
 class ClickAction(BaseAction[ClickParams]):
@@ -102,12 +109,15 @@ class ClickAction(BaseAction[ClickParams]):
             y=position.y if position is not None else None,
             trial=validated_params.trial,
             force=force,
+            dispatch_event=validated_params.dispatch_event,
         )
         guard_config = ClickGuardConfig(
             timeout_ms=float(timeout),
             frame_probe_window_ms=float(validated_params.frame_probe_window_ms),
             frame_probe_ttl_seconds=float(validated_params.frame_probe_ttl_seconds),
             stall_policy=validated_params.frame_stall_policy,
+            # 事件派发兜底需要「有没有 click 事件」这个结论，采样随之开启
+            dispatch_probe=validated_params.dispatch_event,
         )
 
         try:
@@ -165,6 +175,7 @@ class ClickAction(BaseAction[ClickParams]):
                     logs.append(
                         f"{FRAME_STALLED_MARKER}: 页面未产帧，已跳过稳定性等待（force）完成点击"
                     )
+                logs.extend(outcome.diagnostic_lines())
             else:
                 if position is None:
                     raise ValueError("没有 locator 时必须提供 position")
@@ -205,7 +216,7 @@ class ClickAction(BaseAction[ClickParams]):
             return ActionResult(
                 success=False,
                 error=str(e),
-                logs=[str(e)],
+                logs=[str(e), *_click_diagnostic_lines(e)],
                 execution_time=time.time() - start_time,
                 action_id=self.metadata.id,
                 action_name=self.metadata.name,
@@ -217,7 +228,7 @@ class ClickAction(BaseAction[ClickParams]):
             return ActionResult(
                 success=False,
                 error=f"点击失败（{kind.value}）: {e}",
-                logs=[str(e)],
+                logs=[str(e), *_click_diagnostic_lines(e)],
                 execution_time=time.time() - start_time,
                 action_id=self.metadata.id,
                 action_name=self.metadata.name,
@@ -227,6 +238,7 @@ class ClickAction(BaseAction[ClickParams]):
             return ActionResult(
                 success=False,
                 error=str(e),
+                logs=_click_diagnostic_lines(e),
                 execution_time=time.time() - start_time,
                 action_id=self.metadata.id,
                 action_name=self.metadata.name,
