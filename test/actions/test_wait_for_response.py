@@ -509,6 +509,268 @@ class TestWaitForResponseAction:
         with pytest.raises(ValidationError):
             WaitForResponseParams(url_pattern="**/api/ping", trigger_retries=9)
 
+    # ── 请求观测：区分「没发出」与「已发出但没响应」 ──
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_timeout_reports_request_not_sent(self):
+        """点击后没有任何匹配请求：error 归类 request_not_sent，日志带 request_sent=false"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content('<button id="go">提交</button>')
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert "request_not_sent" in (result.error or "")
+        joined = "\n".join(result.logs)
+        assert "request_sent=false" in joined, joined
+        assert "匹配请求=0" in joined, joined
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_timeout_reports_request_sent_no_response_with_failure_reason(self):
+        """请求已发出但被中断：归类 request_sent_no_response，并记录 requestfailed 原因"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.unroute_all()
+
+        async def _abort(route: Route) -> None:
+            await route.abort("failed")
+
+        await self.page.route("**/api/ping", _abort)
+        await self.page.set_content(
+            """
+            <button id="go">提交</button>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                fetch('https://mock.local/api/ping', {method: 'POST'});
+              });
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert "request_sent_no_response" in (result.error or "")
+        joined = "\n".join(result.logs)
+        assert "request_sent=true" in joined, joined
+        assert "匹配请求: POST" in joined, joined
+        assert "resource_type=fetch" in joined, joined
+        assert "请求失败: POST" in joined, joined
+        assert "reason=" in joined, joined
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_response_business_code_is_recorded(self):
+        """收到响应但业务 code != 0：记录 code / message，动作本身仍视为命中响应"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.unroute_all()
+
+        async def _handler(route: Route) -> None:
+            await route.fulfill(
+                status=200, body='{"code":-111,"message":"CSRF 校验失败"}'
+            )
+
+        await self.page.route("**/api/ping", _handler)
+        await self.page.set_content(
+            '<script>setTimeout(() => fetch("https://mock.local/api/ping"), 50)</script>'
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping", include_body=True, timeout=5000
+            ),
+        )
+        result = await action.execute()
+
+        assert result.success
+        assert result.data.response_code == -111
+        assert result.data.response_message == "CSRF 校验失败"
+        assert "响应业务码: code=-111" in "\n".join(result.logs)
+
+    # ── 验证码 / 编辑器模型：命中即失败，且不再点击 ──
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_captcha_blocks_click_and_reports_captcha_required(self):
+        """点击前检测到风控验证码：直接 captcha_required，不再点击 / 重试"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            """
+            <button id="go">发布</button>
+            <div id="risk" data-v-risk>请完成验证</div>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                window.__clicked = (window.__clicked || 0) + 1;
+              });
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                trigger_retries=1,
+                captcha_locator=LocatorSpec(value="[data-v-risk]"),
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert "captcha_required" in (result.error or "")
+        clicked = await self.page.evaluate("window.__clicked || 0")
+        assert clicked == 0, "出现验证码时不应点击发布"
+        assert "点击前验证码探测: visible=true" in "\n".join(result.logs)
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_success_logs_include_editor_model_values(self):
+        """成功发布也要在动作日志里留下点击前的编辑器模型值"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.unroute_all()
+
+        async def _handler(route: Route) -> None:
+            await route.fulfill(status=200, body='{"code":0}')
+
+        await self.page.route("**/api/ping", _handler)
+        await self.page.set_content(
+            """
+            <div id="host">
+              <button id="go">发布</button>
+            </div>
+            <script>
+              (() => {
+                const host = document.getElementById('host');
+                host.inputValue = '要发布的评论';
+                host.nodes = [document.getElementById('go')];
+                document.getElementById('go').addEventListener('click', () => {
+                  fetch('https://mock.local/api/ping', {method: 'POST'});
+                });
+              })();
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                trigger_model_locator=LocatorSpec(value="#host"),
+                timeout=3000,
+            ),
+        )
+        result = await action.execute()
+
+        assert result.success, result.error
+        joined = "\n".join(result.logs)
+        assert "点击前编辑器模型:" in joined, joined
+        assert "inputValue=非空" in joined, joined
+        assert "nodes=非空" in joined, joined
+        assert "点击后编辑器模型:" in joined, joined
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_empty_editor_model_blocks_click(self):
+        """编辑器内部模型为空：直接 editor_model_empty，不点击发布"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            """
+            <div id="host">
+              <div id="editor" contenteditable="true">已有文本</div>
+              <button id="go">发布</button>
+            </div>
+            <script>
+              (() => {
+                const host = document.getElementById('host');
+                host.inputValue = '';
+                host.nodes = [];
+                document.getElementById('go').addEventListener('click', () => {
+                  window.__clicked = (window.__clicked || 0) + 1;
+                });
+              })();
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                trigger_model_locator=LocatorSpec(value="#host"),
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert "editor_model_empty" in (result.error or "")
+        clicked = await self.page.evaluate("window.__clicked || 0")
+        assert clicked == 0, "编辑器模型为空时不应点击发布"
+        joined = "\n".join(result.logs)
+        assert "点击前编辑器模型:" in joined, joined
+        assert "inputValue=空" in joined, joined
+        assert "nodes=空" in joined, joined
+
 
 #: 发布按钮「慢但正常」：入场动画 5s 才停稳，Playwright 的可操作性轮询要等它稳定。
 #: 这正是实测失败形态（B站发布按钮点击耗时 4.5~7.5s，早期被 3000ms×1.5 的点击

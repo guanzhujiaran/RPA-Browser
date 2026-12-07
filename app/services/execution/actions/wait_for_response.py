@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from loguru import logger
@@ -36,10 +38,12 @@ from app.services.execution.click_guard import (
     ClickGuardConfig,
     ClickOptions,
     ClickTimeoutError,
+    EditorModelSnapshot,
     PageFrameStalledError,
     click_diagnostics_of_error,
     dispatch_probe_of_error,
     guarded_click,
+    read_editor_model,
     resolve_budget_seconds,
     wait_bounded,
 )
@@ -48,6 +52,8 @@ from app.services.execution.locator import (
     LocatorNotActionableError,
     LocatorNotFoundError,
     LocatorTarget,
+    apply_pick,
+    build_locator,
     classify_element_failure,
     describe_spec,
     resolve_target,
@@ -58,6 +64,21 @@ _MAX_BODY_CHARS = 20000
 
 #: 读取响应体的上限（秒）：状态码与 URL 已经够判定，正文读不到不该拖住动作
 _BODY_READ_TIMEOUT_SECONDS: float = 5.0
+
+#: 验证码探测单次上限（秒）：只读 is_visible，页面冻结时自己收口
+_CAPTCHA_PROBE_TIMEOUT_SECONDS: float = 2.0
+
+#: 请求观测单条 URL / 失败原因的字符上限（写进动作日志，必须有界）
+_TRACE_URL_CHARS = 300
+_TRACE_REASON_CHARS = 200
+_TRACE_MAX_LINES = 5
+
+#: 失败分类稳定标记（error / logs 里可直接检索）
+REQUEST_NOT_SENT_MARKER = "request_not_sent"
+REQUEST_SENT_NO_RESPONSE_MARKER = "request_sent_no_response"
+CAPTCHA_REQUIRED_MARKER = "captcha_required"
+EDITOR_MODEL_EMPTY_MARKER = "editor_model_empty"
+EDITOR_MODEL_UNAVAILABLE_MARKER = "editor_model_unavailable"
 
 #: 触发点击的重试硬上限。
 #:
@@ -327,6 +348,175 @@ def _record_dispatch(exc: BaseException, diag_logs: list[str]) -> None:
         _record_diagnostic(diag_logs, probe.describe())
 
 
+def _clip_trace(value: Any, limit: int) -> str:
+    """日志字段有界裁剪（URL / 失败原因不允许无界写入）。"""
+    text = "" if value is None else str(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+@dataclass(slots=True)
+class _RequestTrace:
+    """一次触发尝试内的请求 / 响应观测（只读，不参与响应匹配本身）。
+
+    用途：`expect_response` 超时后，区分「点击后请求根本没发出」与
+    「请求已发出但没收到响应」。两者都长成超时，但排障方向完全不同：
+    前者是点击 / 前端状态问题，后者是网络 / 服务端 / 风控拦截问题。
+    """
+
+    requests: list[dict[str, Any]] = field(default_factory=list)
+    failures: list[dict[str, Any]] = field(default_factory=list)
+    responses: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def sent(self) -> bool:
+        """是否观测到至少一条匹配请求。"""
+        return bool(self.requests)
+
+    @property
+    def classification(self) -> str:
+        """失败分类：request_not_sent / request_sent_no_response。"""
+        return (
+            REQUEST_SENT_NO_RESPONSE_MARKER
+            if self.sent
+            else REQUEST_NOT_SENT_MARKER
+        )
+
+    def describe_lines(self) -> list[str]:
+        """单行观测摘要 + 有界的请求 / 失败 / 响应明细。"""
+        lines = [
+            f"请求观测: request_sent={'true' if self.sent else 'false'} "
+            f"匹配请求={len(self.requests)} requestfailed={len(self.failures)} "
+            f"匹配响应={len(self.responses)}"
+        ]
+        for item in self.requests[:_TRACE_MAX_LINES]:
+            lines.append(
+                f"匹配请求: {item['method']} {item['url']} "
+                f"resource_type={item['resource_type']}"
+            )
+        if len(self.requests) > _TRACE_MAX_LINES:
+            lines.append(
+                f"匹配请求: 其余 {len(self.requests) - _TRACE_MAX_LINES} 条已省略"
+            )
+        for item in self.failures[:_TRACE_MAX_LINES]:
+            lines.append(
+                f"请求失败: {item['method']} {item['url']} reason={item['failure']}"
+            )
+        if len(self.failures) > _TRACE_MAX_LINES:
+            lines.append(
+                f"请求失败: 其余 {len(self.failures) - _TRACE_MAX_LINES} 条已省略"
+            )
+        for item in self.responses[:_TRACE_MAX_LINES]:
+            lines.append(
+                f"匹配响应: {item['method']} {item['url']} "
+                f"response_status={item['status']}"
+            )
+        return lines
+
+
+def _request_matches(request, matcher: re.Pattern[str], expected_method: str | None) -> bool:
+    """请求是否命中 url_pattern + method（与响应匹配口径保持一致）。"""
+    try:
+        if not matcher.fullmatch(request.url):
+            return False
+        if expected_method is None:
+            return True
+        return str(request.method).upper() == expected_method
+    except Exception:  # noqa: BLE001 - 纯诊断，任何读取失败都按不命中处理
+        return False
+
+
+def _attach_request_trace(
+    page,
+    matcher: re.Pattern[str],
+    expected_method: str | None,
+    trace: _RequestTrace,
+) -> list[tuple[str, Any]]:
+    """在点击前注册请求 / 请求失败 / 响应监听，返回可移除的 (事件, handler) 列表。"""
+
+    def on_request(request) -> None:
+        if not _request_matches(request, matcher, expected_method):
+            return
+        try:
+            resource_type = str(request.resource_type or "")
+        except Exception:  # noqa: BLE001
+            resource_type = ""
+        trace.requests.append(
+            {
+                "method": str(request.method).upper(),
+                "url": _clip_trace(request.url, _TRACE_URL_CHARS),
+                "resource_type": resource_type,
+            }
+        )
+
+    def on_request_failed(request) -> None:
+        if not _request_matches(request, matcher, expected_method):
+            return
+        try:
+            failure = _clip_trace(request.failure, _TRACE_REASON_CHARS)
+        except Exception as exc:  # noqa: BLE001
+            failure = f"<读取失败: {_clip_trace(exc, 120)}>"
+        trace.failures.append(
+            {
+                "method": str(request.method).upper(),
+                "url": _clip_trace(request.url, _TRACE_URL_CHARS),
+                "failure": failure or "unknown",
+            }
+        )
+
+    def on_response(response) -> None:
+        try:
+            request = response.request
+            if not matcher.fullmatch(response.url):
+                return
+            method = str(request.method).upper()
+            if expected_method is not None and method != expected_method:
+                return
+            status = int(response.status)
+        except Exception:  # noqa: BLE001 - 纯诊断
+            return
+        trace.responses.append(
+            {
+                "method": method,
+                "url": _clip_trace(response.url, _TRACE_URL_CHARS),
+                "status": status,
+            }
+        )
+
+    handlers: list[tuple[str, Any]] = [
+        ("request", on_request),
+        ("requestfailed", on_request_failed),
+        ("response", on_response),
+    ]
+    for event_name, handler in handlers:
+        page.on(event_name, handler)
+    return handlers
+
+
+def _detach_request_trace(page, handlers: list[tuple[str, Any]]) -> None:
+    """摘除请求观测监听，避免跨步骤累积。"""
+    for event_name, handler in handlers:
+        with contextlib.suppress(Exception):
+            page.remove_listener(event_name, handler)
+
+
+def _extract_business_code(response_text: str) -> tuple[int | None, str]:
+    """从响应体 JSON 中提取业务码 code / message（不可解析时返回 None）。"""
+    if not response_text:
+        return None, ""
+    try:
+        payload = json.loads(response_text)
+    except (TypeError, ValueError):
+        return None, ""
+    if not isinstance(payload, dict):
+        return None, ""
+    code = payload.get("code")
+    if not isinstance(code, int) or isinstance(code, bool):
+        return None, ""
+    return code, str(payload.get("message") or "")[:200]
+
+
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     """把 Playwright 风格的 glob 转成正则（用于响应 URL 匹配）。
 
@@ -377,6 +567,46 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
     # 那一段。套用统一的 params.timeout×倍率 上限会把正常重试路径误杀，因此关掉
     # 动作级墙钟，由各段（``wait_bounded``）自己收口。
     guard_wall_clock: bool = False
+
+    async def _captcha_visible(self, spec) -> bool:
+        """探测风控验证码是否可见（只读、有界；失败按未出现处理）。
+
+        选择器完全来自动作参数，动作本身不判断站点。命中任一可见元素即视为
+        出现验证码——此时继续点击/等待只会被风控反复拦截，必须直接收口。
+        """
+        try:
+            locator = build_locator(self.page, spec)
+            if spec.pick is not None:
+                locator = apply_pick(locator, spec, LocatorPickEnum.FIRST)
+            count_task = asyncio.ensure_future(locator.count())
+            if not await wait_bounded(count_task, _CAPTCHA_PROBE_TIMEOUT_SECONDS):
+                return False
+            count = await count_task
+            if count <= 0:
+                return False
+            limit = 1 if spec.pick is not None else min(int(count), 5)
+            for index in range(limit):
+                visible_task = asyncio.ensure_future(locator.nth(index).is_visible())
+                if not await wait_bounded(visible_task, _CAPTCHA_PROBE_TIMEOUT_SECONDS):
+                    continue
+                if await visible_task:
+                    return True
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 纯诊断，探测失败不改变原流程
+            logger.warning(
+                f"[WaitForResponseAction] 验证码探测失败（按未出现处理）: {exc}"
+            )
+            return False
+
+    async def _read_trigger_model(
+        self, spec, properties: list[str]
+    ) -> EditorModelSnapshot:
+        """读取触发目标所属编辑器组件的内部模型（只读、有界）。"""
+        locator = build_locator(self.page, spec)
+        locator = apply_pick(locator, spec, LocatorPickEnum.FIRST)
+        return await read_editor_model(locator, properties)
 
     async def _execute(self) -> ActionResult[WaitForResponseResult]:
         start_time = time.time()
@@ -442,6 +672,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
         )
         response = None
         diag_logs: list[str] = []
+        trace = _RequestTrace()
 
         def _fail_action(
             error: str, logs: list[str] | None = None
@@ -451,6 +682,19 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
 
         for attempt in range(1, max_attempts + 1):
             trigger_done = False
+            # 成功路径也要把「点击前编辑器模型 / 验证码探测」写进 ActionResult.logs：
+            # 发布步骤本身可能成功，但用户仍需要看到点击前的模型值，才能解释
+            # 「为什么这次能发出去」或「模型是否曾为空」。
+            captcha_before_line = ""
+            model_before_line = ""
+            captcha_after_line = ""
+            model_after_line = ""
+            trace = _RequestTrace()
+            # 请求观测必须在点击之前注册：与 expect_response 同一时间窗，
+            # 才能回答「点击后到底有没有发出请求」这个关键问题。
+            trace_handlers = _attach_request_trace(
+                self.page, matcher, expected_method, trace
+            )
             try:
                 # 关键点：**先注册监听，再触发**。Playwright 只捕获「注册之后到达」的响应，
                 # 若把点击放在上一个步骤里，click 自身耗时（实测 2~3s）足以吞掉响应，
@@ -524,6 +768,69 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 logs=[str(exc)],
                             )
 
+                        # 点击前双保险：风控验证码 / 编辑器内部模型。
+                        # 命中任一异常都**不点击**——验证码下继续点只会被反复拦截；
+                        # DOM 有文本但编辑器模型为空时，点击发布通常会被组件静默吞掉。
+                        if params.captcha_locator is not None:
+                            captcha_before = await self._captcha_visible(
+                                params.captcha_locator
+                            )
+                            captcha_before_line = (
+                                "点击前验证码探测: "
+                                f"visible={'true' if captcha_before else 'false'}"
+                            )
+                            _record_diagnostic(diag_logs, captcha_before_line)
+                            if captcha_before:
+                                logger.warning(
+                                    f"[WaitForResponseAction] 点击前检测到验证码"
+                                    f"（{CAPTCHA_REQUIRED_MARKER}），停止触发与重试: "
+                                    f"trigger={trigger_desc}"
+                                )
+                                return _fail_action(
+                                    error=(
+                                        f"等待响应失败（{CAPTCHA_REQUIRED_MARKER}："
+                                        f"点击前检测到风控验证码，已停止触发与重试）: "
+                                        f"pattern={params.url_pattern} "
+                                        f"trigger={trigger_desc}"
+                                    ),
+                                    logs=["验证码已出现，未执行点击"],
+                                )
+                        if params.trigger_model_locator is not None:
+                            model_before = await self._read_trigger_model(
+                                params.trigger_model_locator,
+                                params.trigger_model_properties,
+                            )
+                            model_before_line = f"点击前{model_before.describe()}"
+                            _record_diagnostic(diag_logs, model_before_line)
+                            if model_before.error:
+                                logger.warning(
+                                    f"[WaitForResponseAction] 编辑器模型读取失败"
+                                    f"（{EDITOR_MODEL_UNAVAILABLE_MARKER}），不点击: "
+                                    f"{model_before.error}"
+                                )
+                                return _fail_action(
+                                    error=(
+                                        f"点击前模型校验失败（{EDITOR_MODEL_UNAVAILABLE_MARKER}，"
+                                        f"未点击）: 定位器="
+                                        f"{describe_spec(params.trigger_model_locator)} "
+                                        f"{model_before.describe()}"
+                                    ),
+                                )
+                            if not model_before.ok:
+                                logger.warning(
+                                    f"[WaitForResponseAction] 编辑器内部模型为空"
+                                    f"（{EDITOR_MODEL_EMPTY_MARKER}），不点击: "
+                                    f"{model_before.describe()}"
+                                )
+                                return _fail_action(
+                                    error=(
+                                        f"点击前模型校验失败（{EDITOR_MODEL_EMPTY_MARKER}，"
+                                        f"未点击）: 定位器="
+                                        f"{describe_spec(params.trigger_model_locator)} "
+                                        f"{model_before.describe()}"
+                                    ),
+                                )
+
                         try:
                             outcome = await guarded_click(
                                 self.page,
@@ -549,6 +856,36 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                             target, phase="点击后", attempt=attempt
                         )
                         _record_diagnostic(diag_logs, after_snapshot.describe())
+                        if params.captcha_locator is not None:
+                            captcha_after = await self._captcha_visible(
+                                params.captcha_locator
+                            )
+                            captcha_after_line = (
+                                "点击后验证码探测: "
+                                f"visible={'true' if captcha_after else 'false'}"
+                            )
+                            _record_diagnostic(diag_logs, captcha_after_line)
+                            if captcha_after:
+                                logger.warning(
+                                    f"[WaitForResponseAction] 点击后出现验证码"
+                                    f"（{CAPTCHA_REQUIRED_MARKER}），不再重试: "
+                                    f"trigger={trigger_desc}"
+                                )
+                                return _fail_action(
+                                    error=(
+                                        f"等待响应失败（{CAPTCHA_REQUIRED_MARKER}："
+                                        f"点击后出现风控验证码，已停止重试）: "
+                                        f"pattern={params.url_pattern} "
+                                        f"trigger={trigger_desc}"
+                                    ),
+                                )
+                        if params.trigger_model_locator is not None:
+                            model_after = await self._read_trigger_model(
+                                params.trigger_model_locator,
+                                params.trigger_model_properties,
+                            )
+                            model_after_line = f"点击后{model_after.describe()}"
+                            _record_diagnostic(diag_logs, model_after_line)
                         trigger_done = True
                     # 等响应本身也必须「有界 + 弃管」：驱动侧卡死时 event.value
                     # 永不返回（实测 4.5 分钟零日志），而这一层不能靠外层通用上限
@@ -556,13 +893,17 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     wait_task = asyncio.ensure_future(event.value)
                     wait_budget = max(0.5, params.timeout / 1000.0 + 2.0)
                     if not await wait_bounded(wait_task, wait_budget):
+                        for line in trace.describe_lines():
+                            _record_diagnostic(diag_logs, line)
                         logger.warning(
                             f"[WaitForResponseAction] 等待响应无响应，已弃管: "
-                            f"pattern={params.url_pattern} 预算={wait_budget:.1f}s"
+                            f"pattern={params.url_pattern} 预算={wait_budget:.1f}s "
+                            f"分类={trace.classification}"
                         )
                         return _fail_action(
                             error=(
-                                f"等待响应超时（{params.timeout}ms + 宽限内无匹配响应，"
+                                f"等待响应超时（{trace.classification}，"
+                                f"{params.timeout}ms + 宽限内无匹配响应，"
                                 f"页面/网络疑似冻结）: pattern={params.url_pattern} "
                                 f"method={expected_method or 'ANY'} trigger={trigger_desc}"
                             ),
@@ -592,9 +933,34 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                         ),
                         logs=[f"{exc}"],
                     )
+                # 先落请求观测：无论后续重试还是收口，这组证据都是排障起点。
+                for line in trace.describe_lines():
+                    _record_diagnostic(diag_logs, line)
+                # 验证码优先收口：风控挑战挂着时再点只会被反复拦截，
+                # 而且每次重试都可能重复提交，必须在重试判定之前拦住。
+                if (
+                    trigger_done
+                    and params.captcha_locator is not None
+                    and await self._captcha_visible(params.captcha_locator)
+                ):
+                    logger.warning(
+                        f"[WaitForResponseAction] 等待超时且检测到验证码"
+                        f"（{CAPTCHA_REQUIRED_MARKER}），不再重试: "
+                        f"pattern={params.url_pattern} trigger={trigger_desc}"
+                    )
+                    return _fail_action(
+                        error=(
+                            f"等待响应失败（{CAPTCHA_REQUIRED_MARKER}："
+                            f"等待超时且页面出现风控验证码，已停止重试）: "
+                            f"pattern={params.url_pattern} "
+                            f"trigger={trigger_desc}"
+                        ),
+                    )
                 if attempt < max_attempts:
                     logger.warning(
-                        f"[WaitForResponseAction] 第 {attempt}/{max_attempts} 次点击后未等到响应，"
+                        f"[WaitForResponseAction] 第 {attempt}/{max_attempts} 次点击后未等到响应"
+                        f"（{trace.classification}，request_sent="
+                        f"{'true' if trace.sent else 'false'}），"
                         f"{params.trigger_retry_interval}ms 后重试: pattern={params.url_pattern} "
                         f"trigger={trigger_desc}"
                     )
@@ -604,11 +970,13 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                 logger.warning(
                     f"[WaitForResponseAction] 等待响应超时: pattern={params.url_pattern} "
                     f"pattern_type={params.pattern_type} method={expected_method} "
-                    f"trigger={trigger_desc} attempts={attempt}"
+                    f"trigger={trigger_desc} attempts={attempt} "
+                    f"分类={trace.classification}"
                 )
                 return _fail_action(
                     error=(
-                        f"等待响应超时（{params.timeout}ms 内没有匹配的响应，"
+                        f"等待响应超时（{trace.classification}，"
+                        f"{params.timeout}ms 内没有匹配的响应，"
                         f"已点击 {attempt} 次）: "
                         f"pattern={params.url_pattern} method={expected_method or 'ANY'} "
                         f"trigger={trigger_desc}"
@@ -629,6 +997,9 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     error=f"触发点击失败（{kind.value}）: 定位器={trigger_desc}",
                     logs=[str(exc)],
                 )
+            finally:
+                # 请求观测只覆盖本次尝试窗口，避免跨步骤 / 跨重试累积。
+                _detach_request_trace(self.page, trace_handlers)
 
         if response is None:  # pragma: no cover - 循环内已覆盖所有失败出口
             return ActionResult(
@@ -644,9 +1015,41 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             response_text = await self._read_body_text(response)
 
         status = int(response.status)
+        try:
+            response_method = str(response.request.method).upper()
+            response_resource_type = str(response.request.resource_type or "")
+        except Exception:  # noqa: BLE001 - 纯日志字段
+            response_method = ""
+            response_resource_type = ""
+        response_code, response_message = _extract_business_code(response_text)
+        success_logs = list(trace.describe_lines())
+        for line in (
+            captcha_before_line,
+            model_before_line,
+            captcha_after_line,
+            model_after_line,
+        ):
+            if line:
+                success_logs.append(line)
+        success_logs.append(
+            f"响应命中: response_status={status} method={response_method or '<未知>'} "
+            f"resource_type={response_resource_type or '<未知>'} "
+            f"url={_clip_trace(response.url, _TRACE_URL_CHARS)} "
+            f"耗时={(time.time() - start_time) * 1000:.0f}ms"
+        )
+        if response_code is not None:
+            success_logs.append(
+                f"响应业务码: code={response_code} message={response_message!r}"
+            )
+            if response_code != 0:
+                logger.warning(
+                    f"[WaitForResponseAction] 响应业务码非 0: code={response_code} "
+                    f"message={response_message} url={_clip_trace(response.url, _TRACE_URL_CHARS)}"
+                )
         logger.info(
             f"[WaitForResponseAction] 命中响应: status={status} url={response.url} "
-            f"body_chars={len(response_text)}"
+            f"method={response_method} body_chars={len(response_text)} "
+            f"code={response_code}"
         )
         return ActionResult(
             success=True,
@@ -655,7 +1058,10 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                 response_ok=bool(response.ok),
                 response_url=response.url,
                 response_text=response_text,
+                response_code=response_code,
+                response_message=response_message,
             ),
+            logs=success_logs,
             execution_time=time.time() - start_time,
             action_id=self.metadata.id,
             action_name=self.metadata.name,

@@ -39,7 +39,7 @@ import asyncio
 import contextlib
 import time
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Sequence
 
 from loguru import logger
 from playwright.async_api import Locator
@@ -812,6 +812,214 @@ async def _hit_test_target(locator: Locator) -> ClickHitTest | None:
         return ClickHitTest(error=f"{type(exc).__name__}: {str(exc)[:200]}")
 
 
+#: 读取编辑器内部模型的 in-page 上限（秒）：页面冻结时 evaluate 不返回，自己收口。
+_EDITOR_MODEL_READ_TIMEOUT_SECONDS: float = 3.0
+
+#: 单条模型属性预览的字符上限：模型值可能是一整段评论正文，日志只留可辨识前缀。
+_EDITOR_MODEL_PREVIEW_CHARS = 120
+
+#: 编辑器模型只读脚本（站点无关）：按调用方给的属性名读取组件内部状态。
+#:
+#: 为什么需要它：fill() 只保证把文本写进 DOM，富文本 / Web Component 编辑器
+#: 往往还有一层内部模型（如 inputValue / nodes）。DOM 有值而模型为空时，
+#: 点击发布通常会被组件静默吞掉——页面看起来「点了没反应」，排查时却只看到
+#: DOM 文本正常。这里只读取、不修改任何页面状态。
+_EDITOR_MODEL_SCRIPT = (
+    r"""
+(el, propertyNames) => {
+  const clip = (value, limit) => {
+    const text = value == null ? '' : String(value);
+    return text.length > limit ? text.slice(0, limit) + '…' : text;
+  };
+  const describe = (name) => {
+    let value;
+    try {
+      value = el[name];
+    } catch (error) {
+      return { name: name, error: clip(error, 120) };
+    }
+    if (value === null || value === undefined) {
+      return { name: name, type: 'null' };
+    }
+    if (typeof value === 'string') {
+      return {
+        name: name,
+        type: 'string',
+        length: value.length,
+        preview: clip(value, 120),
+      };
+    }
+    // NodeList / HTMLCollection / 数组：长度就是「是否有内容」的直接信号
+    if (typeof value === 'object' && typeof value.length === 'number') {
+      const parts = [];
+      try {
+        const size = Math.min(value.length, 20);
+        for (let i = 0; i < size; i += 1) {
+          const node = value[i];
+          parts.push((node && (node.textContent || node.nodeValue)) || '');
+        }
+      } catch (error) {
+        // 只影响预览，不影响长度判定
+      }
+      return {
+        name: name,
+        type: Array.isArray(value) ? 'array' : 'collection',
+        length: value.length,
+        preview: clip(parts.join(''), 120),
+      };
+    }
+    if (typeof value === 'object') {
+      let text = '';
+      try {
+        text = value.textContent || value.value || '';
+      } catch (error) {
+        // 只影响预览
+      }
+      return {
+        name: name,
+        type: 'object',
+        length: text ? String(text).length : null,
+        preview: clip(text, 120),
+      };
+    }
+    return { name: name, type: typeof value, preview: clip(value, 120) };
+  };
+  return { tag: el.tagName || '', props: propertyNames.map(describe) };
+}
+"""
+)
+
+
+@dataclass(frozen=True, slots=True)
+class EditorModelEntry:
+    """单个编辑器模型属性的读取结果（只读诊断值对象）。"""
+
+    name: str
+    preview: str = ""
+    length: int | None = None
+    non_empty: bool | None = None
+    error: str | None = None
+
+    def describe(self) -> str:
+        if self.error:
+            return f"{self.name}=<读取失败: {self.error}>"
+        length = f"len={self.length}" if self.length is not None else "len=未知"
+        state = "未知" if self.non_empty is None else ("非空" if self.non_empty else "空")
+        return f"{self.name}={state}({length}, preview={self.preview!r})"
+
+
+@dataclass(frozen=True, slots=True)
+class EditorModelSnapshot:
+    """编辑器内部模型快照（inputValue / nodes 等；只读采集，由调用方决定是否阻断）。"""
+
+    tag: str = ""
+    entries: tuple[EditorModelEntry, ...] = ()
+    ok: bool = False
+    error: str | None = None
+
+    @classmethod
+    def of(cls, raw: Any) -> "EditorModelSnapshot":
+        """唯一边界转换：``locator.evaluate`` 的 JS 返回 → 值对象。"""
+        if not isinstance(raw, dict):
+            return cls(error="evaluate 返回格式异常")
+        items = raw.get("props")
+        if not isinstance(items, list):
+            return cls(tag=str(raw.get("tag") or ""), error="props 字段格式异常")
+        entries: list[EditorModelEntry] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if item.get("error"):
+                entries.append(
+                    EditorModelEntry(name=name, error=str(item["error"])[:120])
+                )
+                continue
+            length_raw = item.get("length")
+            try:
+                length = (
+                    int(length_raw)
+                    if isinstance(length_raw, (int, float))
+                    else None
+                )
+            except (TypeError, ValueError):
+                length = None
+            preview = str(item.get("preview") or "")[:_EDITOR_MODEL_PREVIEW_CHARS]
+            non_empty = length > 0 if length is not None else bool(preview.strip())
+            entries.append(
+                EditorModelEntry(
+                    name=name, preview=preview, length=length, non_empty=non_empty
+                )
+            )
+        # 非空判定：优先看 inputValue（编辑器文本模型的主字段）。
+        # nodes 这类集合可能始终包含空节点，单看 length 会把「空编辑器」误判为非空；
+        # 只有在没有可用的 inputValue 时才退回「任一属性非空」。
+        primary = next(
+            (
+                entry
+                for entry in entries
+                if entry.name == "inputValue"
+                and entry.error is None
+                and entry.non_empty is not None
+            ),
+            None,
+        )
+        ok = primary.non_empty if primary is not None else any(
+            entry.non_empty for entry in entries
+        )
+        return cls(
+            tag=str(raw.get("tag") or ""),
+            entries=tuple(entries),
+            ok=bool(ok),
+        )
+
+    def entry(self, name: str) -> EditorModelEntry | None:
+        for item in self.entries:
+            if item.name == name:
+                return item
+        return None
+
+    def describe(self) -> str:
+        """单行可读描述（写进 logger 与 ActionResult.logs）。"""
+        if self.error:
+            return f"编辑器模型读取失败: {self.error}"
+        if not self.entries:
+            return "编辑器模型: <未读取到任何属性>"
+        parts = " ".join(item.describe() for item in self.entries)
+        state = "是" if self.ok else "否"
+        return f"编辑器模型: 宿主={self.tag or '<无>'} {parts} 模型非空={state}"
+
+
+async def read_editor_model(
+    locator: Locator, properties: Sequence[str]
+) -> EditorModelSnapshot:
+    """只读读取编辑器组件宿主上的内部模型属性（有界，失败降级为 error）。
+
+    调用方负责先把 ``locator`` 收窄到单个宿主元素（如 ``.first``）；
+    这里不做任何站点判断，属性名完全由动作参数提供。
+    """
+    names = [str(name).strip() for name in properties if str(name).strip()]
+    if not names:
+        return EditorModelSnapshot(error="未配置模型属性名")
+    try:
+        count_task = asyncio.ensure_future(locator.count())
+        if not await wait_bounded(count_task, _EDITOR_MODEL_READ_TIMEOUT_SECONDS):
+            return EditorModelSnapshot(error="count 超时已弃管")
+        if (await count_task) <= 0:
+            return EditorModelSnapshot(error="编辑器宿主元素未命中")
+        task = asyncio.ensure_future(
+            locator.first.evaluate(_EDITOR_MODEL_SCRIPT, names)
+        )
+        if not await wait_bounded(task, _EDITOR_MODEL_READ_TIMEOUT_SECONDS):
+            return EditorModelSnapshot(error="evaluate 超时已弃管")
+        raw = await task
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 纯诊断，失败降级为带 error 的快照
+        return EditorModelSnapshot(error=f"{type(exc).__name__}: {str(exc)[:200]}")
+    return EditorModelSnapshot.of(raw)
+
+
 async def _dispatch_click_event(
     locator: Locator, *, double: bool, timeout_ms: float
 ) -> bool:
@@ -1007,6 +1215,8 @@ __all__ = [
     "ClickHitTest",
     "ClickOptions",
     "ClickTimeoutError",
+    "EditorModelEntry",
+    "EditorModelSnapshot",
     "MouseEventCounts",
     "PageFrameStalledError",
     "StabilityProbe",
@@ -1015,6 +1225,7 @@ __all__ = [
     "dispatch_probe_of_error",
     "guarded_click",
     "invalidate_frame_state",
+    "read_editor_model",
     "resolve_budget_seconds",
     "stabilize_target",
     "wait_bounded",

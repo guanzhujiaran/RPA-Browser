@@ -10,6 +10,7 @@ from playwright.async_api import Page
 from app.models.execution.action_params import (
     ClickParams,
     InputParams,
+    LocatorSpec,
     ScrollParams,
     HoverParams,
     WaitParams,
@@ -208,6 +209,98 @@ class TestInputAction:
         # 验证新值已替换旧值
         actual_value = await self.page.input_value("#input")
         assert actual_value == "new text", f"Expected 'new text', got '{actual_value}'"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_input_model_empty_falls_back_to_real_keyboard(self):
+        """fill 只写 DOM、编辑器模型为空时：回退真实键盘输入并重新校验"""
+        from app.services.execution.actions.interaction import InputAction
+
+        await self.page.set_content(
+            """
+            <div id="host">
+              <div id="editor" contenteditable="true"></div>
+            </div>
+            <script>
+              (() => {
+                const host = document.getElementById('host');
+                const editor = document.getElementById('editor');
+                host.inputValue = '';
+                host.nodes = [];
+                let realKeys = false;
+                editor.addEventListener('keydown', () => { realKeys = true; });
+                editor.addEventListener('input', () => {
+                  if (!realKeys) return;  // fill 不派发键盘事件，模拟模型不更新
+                  host.inputValue = editor.textContent || '';
+                  host.nodes = (editor.textContent || '').trim() ? [editor] : [];
+                });
+              })();
+            </script>
+            """
+        )
+
+        action = InputAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={"test": True},
+            params=InputParams(
+                selector="#editor",
+                value="hello world",
+                model_locator=LocatorSpec(value="#host"),
+                model_properties=["inputValue", "nodes"],
+            ),
+        )
+        result = await action.execute()
+
+        assert result.success, result.error
+        assert result.data.model_ok is True
+        assert result.data.model_fallback_used is True
+        assert result.data.model_value == "hello world"
+        joined = "\n".join(result.logs)
+        assert "editor_model_empty" in joined, joined
+        assert "press_sequentially" in joined, joined
+        model_value = await self.page.evaluate(
+            "document.getElementById('host').inputValue"
+        )
+        assert model_value == "hello world"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_input_model_still_empty_after_fallback_fails(self):
+        """键盘输入后模型仍为空：动作失败并带 editor_model_empty，供下游阻止发布"""
+        from app.services.execution.actions.interaction import InputAction
+
+        await self.page.set_content(
+            """
+            <div id="host">
+              <div id="editor" contenteditable="true"></div>
+            </div>
+            <script>
+              (() => {
+                const host = document.getElementById('host');
+                host.inputValue = '';
+                host.nodes = [];
+              })();
+            </script>
+            """
+        )
+
+        action = InputAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={"test": True},
+            params=InputParams(
+                selector="#editor",
+                value="hello world",
+                model_locator=LocatorSpec(value="#host"),
+                model_properties=["inputValue", "nodes"],
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert "editor_model_empty" in (result.error or "")
+        assert result.data.model_ok is False
+        assert result.data.model_fallback_used is True
+        assert "键盘输入后" in "\n".join(result.logs)
 
 
 class TestScrollAction:

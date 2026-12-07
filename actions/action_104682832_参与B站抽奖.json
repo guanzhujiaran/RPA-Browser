@@ -8,11 +8,11 @@
   "is_verified": 0,
   "forks_count": 0,
   "created_at": "2026-10-11T23:17:24",
-  "updated_at": "2026-10-19T01:31:38",
+  "updated_at": "2026-12-08T00:00:00",
   "id": 2,
   "action_id": 104682832,
   "name": "参与B站抽奖",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "action_type": "COMPOSITE",
   "parameters_schema": [],
   "steps": [
@@ -1255,6 +1255,9 @@
               "dyn_comments": "",
               "comments_ready": false,
               "captcha_shown": false,
+              "captcha_required": false,
+              "editor_model_ok": false,
+              "editor_model_value": "",
               "skip_reason": "",
               "action_forward": "",
               "action_like": "",
@@ -2424,10 +2427,28 @@
                           "locator": {
                             "value": ".brt-editor:visible"
                           },
-                          "trim": true
+                          "trim": true,
+                          "model_locator": {
+                            "value": "bili-comment-box:has(.brt-editor)",
+                            "pick": "first"
+                          },
+                          "model_properties": [
+                            "inputValue",
+                            "nodes"
+                          ],
+                          "model_fallback": true
                         },
                         "action_id": "input",
-                        "action_type": "input"
+                        "action_type": "input",
+                        "on_error": "continue",
+                        "output_vars": [
+                          "input_value_length",
+                          "editor_model_ok",
+                          "editor_model_value",
+                          "editor_model_nodes_count",
+                          "editor_model_fallback_used",
+                          "editor_model_error"
+                        ]
                       },
                       {
                         "params": {
@@ -2454,7 +2475,7 @@
                       },
                       {
                         "params": {
-                          "expression": "editor_text == comment_text",
+                          "expression": "editor_text == comment_text and editor_model_ok == true",
                           "TrueBranch": [
                             {
                               "params": {
@@ -2505,7 +2526,18 @@
                                 "trigger_retries": 1,
                                 "trigger_retry_interval": 2000,
                                 "trigger_frame_stall_policy": "fail",
-                                "trigger_dispatch_event": true
+                                "trigger_dispatch_event": true,
+                                "trigger_model_locator": {
+                                  "value": "bili-comment-box:has(.brt-editor)",
+                                  "pick": "first"
+                                },
+                                "trigger_model_properties": [
+                                  "inputValue",
+                                  "nodes"
+                                ],
+                                "captcha_locator": {
+                                  "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
+                                }
                               },
                               "action_id": "wait_for_response",
                               "action_type": "wait_for_response",
@@ -2624,7 +2656,15 @@
                                     "params": {
                                       "value": "{{comment_text}}",
                                       "timeout": 5000,
-                                      "trim": true
+                                      "trim": true,
+                                      "model_locator": {
+                                        "value": "bili-comment-box:has(.brt-editor)",
+                                        "pick": "first"
+                                      },
+                                      "model_properties": [
+                                        "inputValue",
+                                        "nodes"
+                                      ]
                                     },
                                     "action_id": "input",
                                     "action_type": "input",
@@ -2705,7 +2745,18 @@
                                       "trigger_retries": 1,
                                       "trigger_retry_interval": 1500,
                                       "trigger_frame_stall_policy": "fail",
-                                      "trigger_dispatch_event": true
+                                      "trigger_dispatch_event": true,
+                                      "trigger_model_locator": {
+                                        "value": "bili-comment-box:has(.brt-editor)",
+                                        "pick": "first"
+                                      },
+                                      "trigger_model_properties": [
+                                        "inputValue",
+                                        "nodes"
+                                      ],
+                                      "captcha_locator": {
+                                        "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
+                                      }
                                     },
                                     "action_id": "wait_for_response",
                                     "action_type": "wait_for_response",
@@ -2824,7 +2875,15 @@
                                             "locator": {
                                               "value": ".brt-editor:visible"
                                             },
-                                            "trim": true
+                                            "trim": true,
+                                            "model_locator": {
+                                              "value": "bili-comment-box:has(.brt-editor)",
+                                              "pick": "first"
+                                            },
+                                            "model_properties": [
+                                              "inputValue",
+                                              "nodes"
+                                            ]
                                           },
                                           "action_id": "input",
                                           "action_type": "input",
@@ -2905,7 +2964,18 @@
                                             "trigger_retries": 1,
                                             "trigger_retry_interval": 1500,
                                             "trigger_frame_stall_policy": "fail",
-                                            "trigger_dispatch_event": true
+                                            "trigger_dispatch_event": true,
+                                            "trigger_model_locator": {
+                                              "value": "bili-comment-box:has(.brt-editor)",
+                                              "pick": "first"
+                                            },
+                                            "trigger_model_properties": [
+                                              "inputValue",
+                                              "nodes"
+                                            ],
+                                            "captcha_locator": {
+                                              "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
+                                            }
                                           },
                                           "action_id": "wait_for_response",
                                           "action_type": "wait_for_response",
@@ -3402,7 +3472,7 @@
                                   {
                                     "params": {
                                       "locator": {
-                                        "value": ".bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
+                                        "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
                                       },
                                       "state": "visible",
                                       "timeout": 2000
@@ -3416,7 +3486,7 @@
                                   },
                                   {
                                     "params": {
-                                      "message": "【第三方评论抽奖】评论未生效：评论区作者={{latest_comment_users_text}}、我的昵称={{self_nickname}}、出现验证码={{captcha_shown}}、评论接口 ok={{reply_ok}}/status={{reply_status}} → 无验证码记skipped终态防重复评论，有验证码下一轮重试",
+                                      "message": "【第三方评论抽奖】评论未生效：评论区作者={{latest_comment_users_text}}、我的昵称={{self_nickname}}、出现验证码={{captcha_shown}}、评论接口 ok={{reply_ok}}/status={{reply_status}} → 无验证码记skipped终态防重复评论，有验证码记 captcha_required 并停止本轮重试",
                                       "log": {
                                         "enabled": true,
                                         "record_params": false,
@@ -3431,6 +3501,62 @@
                                     "input_vars": {
                                       "skip_reason": "评论未生效(见验证码标记)"
                                     }
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "captcha_shown == true",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "message": "【第三方评论抽奖】检测到B站风控验证码（captcha_required）：dynId={{oth_item.dynId}} → 停止本轮后续重试，等待人工处理验证码",
+                                            "log": {
+                                              "enabled": true,
+                                              "record_params": false,
+                                              "record_result": true,
+                                              "record_variables": false,
+                                              "only_on_error": false,
+                                              "max_payload_length": 4000
+                                            }
+                                          },
+                                          "action_id": "print",
+                                          "action_type": "print",
+                                          "input_vars": {
+                                            "skip_reason": "captcha_required",
+                                            "captcha_required": true,
+                                            "record_note": "failed：出现B站风控验证码(captcha_required)，已停止本轮后续重试"
+                                          }
+                                        },
+                                        {
+                                          "params": {
+                                            "level": 3,
+                                            "title": "B站评论触发风控验证码，已停止重试",
+                                            "content": "工作流「参与B站抽奖」在第三方评论发布时检测到B站风控验证码（captcha_required）。\n动态：{{oth_item.dynamicUrl}}\ndynId：{{oth_item.dynId}}\n评论：{{comment_text}}\n处理：已停止本轮后续重试并把该动态记为 failed，请人工完成验证码后下一轮再跑。",
+                                            "channel": "both",
+                                            "dedupe_key": "bili_captcha_required",
+                                            "once_per_day": true
+                                          },
+                                          "action_id": "notify",
+                                          "action_type": "notify",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "success": false,
+                                            "resource_id": "{{oth_item.dynId}}",
+                                            "resource_type": "bili_lottery_others",
+                                            "status": "failed",
+                                            "fail_reason": "captcha_required：出现B站风控验证码，停止本轮重试"
+                                          },
+                                          "action_id": "mark_resource_result",
+                                          "action_type": "mark_resource_result",
+                                          "on_error": "continue"
+                                        }
+                                      ],
+                                      "FalseBranch": []
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else",
+                                    "on_error": "continue"
                                   },
                                   {
                                     "params": {
@@ -3549,7 +3675,15 @@
                                 "locator": {
                                   "value": ".brt-editor:visible"
                                 },
-                                "trim": true
+                                "trim": true,
+                                "model_locator": {
+                                  "value": "bili-comment-box:has(.brt-editor)",
+                                  "pick": "first"
+                                },
+                                "model_properties": [
+                                  "inputValue",
+                                  "nodes"
+                                ]
                               },
                               "action_id": "input",
                               "action_type": "input",
@@ -3710,12 +3844,25 @@
         "iteration_wait_seconds": "{{loop_iteration_wait_seconds}}",
         "max_duration_seconds": 3600,
         "break_condition": {
-          "logic": "AND",
-          "condition": {
-            "field": "self_nickname",
-            "condition_value": "",
-            "condition_value_type": "STRING"
-          }
+          "logic": "OR",
+          "rules": [
+            {
+              "logic": "AND",
+              "condition": {
+                "field": "self_nickname",
+                "condition_value": "",
+                "condition_value_type": "STRING"
+              }
+            },
+            {
+              "logic": "AND",
+              "condition": {
+                "field": "captcha_required",
+                "condition_value": true,
+                "condition_value_type": "BOOLEAN"
+              }
+            }
+          ]
         }
       },
       "action_id": "loop",

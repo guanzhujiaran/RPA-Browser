@@ -46,8 +46,10 @@ from app.services.execution.click_guard import (
     ClickGuardConfig,
     ClickOptions,
     ClickTimeoutError,
+    EditorModelSnapshot,
     click_diagnostics_of_error,
     guarded_click,
+    read_editor_model,
     resolve_budget_seconds,
     wait_bounded,
 )
@@ -70,6 +72,31 @@ def _click_diagnostic_lines(exc: BaseException) -> list[str]:
     """从点击异常上取诊断行（布局漂移 / 命中元素 / 鼠标事件 down-up 一致性）。"""
     diagnostics = click_diagnostics_of_error(exc)
     return diagnostics.lines() if diagnostics is not None else []
+
+
+def _editor_model_value(snapshot: EditorModelSnapshot | None) -> str:
+    """模型值的可辨识预览：优先 inputValue，其次第一个属性。"""
+    if snapshot is None or not snapshot.entries:
+        return ""
+    entry = snapshot.entry("inputValue") or snapshot.entries[0]
+    return entry.preview
+
+
+def _editor_model_nodes_count(snapshot: EditorModelSnapshot | None) -> int:
+    """nodes 集合长度（读不到时为 -1）。"""
+    if snapshot is None:
+        return -1
+    entry = snapshot.entry("nodes")
+    return entry.length if entry is not None and entry.length is not None else -1
+
+
+def _editor_model_error(snapshot: EditorModelSnapshot | None) -> str:
+    """模型校验失败原因（成功 / 未校验时为空）。"""
+    if snapshot is None:
+        return ""
+    if snapshot.error:
+        return snapshot.error
+    return "" if snapshot.ok else "editor_model_empty"
 
 
 class ClickAction(BaseAction[ClickParams]):
@@ -271,11 +298,53 @@ class InputAction(BaseAction[InputParams]):
         value = validated_params.value
         force = validated_params.force
         timeout = validated_params.timeout
+        model_locator = validated_params.model_locator
+        model_properties = validated_params.model_properties or []
         # 首尾空白规范化（默认关闭，由动作 JSON 显式开启）：
         # 输入类控件对首尾换行/空格敏感（如评论框以换行开头会被站点判为空内容），
         # 这里只做「去首尾空白」这一确定性变换，不改变文本中间的内容。
         if validated_params.trim:
             value = value.strip()
+
+        logs: list[str] = []
+        model_snapshot: EditorModelSnapshot | None = None
+        fallback_used = False
+
+        async def _verify_model(phase: str) -> EditorModelSnapshot | None:
+            """读取编辑器内部模型；未配置 model_locator 时跳过（返回 None）。"""
+            if model_locator is None:
+                return None
+            locator = build_locator(self.page, model_locator)
+            locator = apply_pick(locator, model_locator, LocatorPickEnum.FIRST)
+            snapshot = await read_editor_model(locator, model_properties)
+            logs.append(f"{phase}{snapshot.describe()}")
+            logger.info(f"[InputAction] {phase}{snapshot.describe()}")
+            return snapshot
+
+        def _result(
+            success: bool,
+            *,
+            error: str | None = None,
+            snapshot: EditorModelSnapshot | None,
+            value_length: int | None = None,
+        ) -> ActionResult[InputResult]:
+            data = InputResult(
+                value_length=len(value) if value_length is None else value_length,
+                model_ok=True if snapshot is None else snapshot.ok,
+                model_value=_editor_model_value(snapshot),
+                model_nodes_count=_editor_model_nodes_count(snapshot),
+                model_fallback_used=fallback_used,
+                model_error=_editor_model_error(snapshot),
+            )
+            return ActionResult(
+                success=success,
+                error=error,
+                data=data,
+                logs=logs,
+                execution_time=time.time() - start_time,
+                action_id=self.metadata.id,
+                action_name=self.metadata.name,
+            )
 
         try:
             # 构建 fill 参数字典（符合 Playwright API）
@@ -287,6 +356,7 @@ class InputAction(BaseAction[InputParams]):
             if timeout != 30000:
                 fill_kwargs["timeout"] = timeout
 
+            target = None
             if locator_spec is not None:
                 target = await resolve_or_skip(
                     self.page,
@@ -297,14 +367,12 @@ class InputAction(BaseAction[InputParams]):
                     missing=validated_params.missing,
                 )
                 if target is None:
-                    return ActionResult(
-                        success=True,
-                        data=InputResult(value_length=0),
-                        logs=["元素未命中，按 missing=ignore 跳过输入"],
-                        execution_time=time.time() - start_time,
-                        action_id=self.metadata.id,
-                        action_name=self.metadata.name,
-                    )
+                    logs.append("元素未命中，按 missing=ignore 跳过输入")
+                    # 跳过输入时模型必然不会被填上：显式置 false，
+                    # 避免下游误判「输入已完成」而继续点击发布。
+                    if model_locator is not None:
+                        model_snapshot = EditorModelSnapshot(error="element_not_found")
+                    return _result(True, snapshot=model_snapshot, value_length=0)
                 fill_kwargs["timeout"] = timeout
                 logger.info(
                     f"[InputAction] fill 参数: {fill_kwargs} 命中={target.description}"
@@ -315,19 +383,89 @@ class InputAction(BaseAction[InputParams]):
                 logger.info("[InputAction] 无 locator，使用 page.keyboard.type 输入")
                 await self.page.keyboard.type(value)
 
-            return ActionResult(
-                success=True,
-                data=InputResult(value_length=len(value)),
-                execution_time=time.time() - start_time,
-                action_id=self.metadata.id,
-                action_name=self.metadata.name,
-            )
+            # 只对「非空输入」校验模型：空值往往用于清空控件，
+            # 此时模型为空是预期结果，不应判失败。
+            if model_locator is not None and value.strip():
+                model_snapshot = await _verify_model("输入后")
+                if model_snapshot is not None and not model_snapshot.ok:
+                    if model_snapshot.error:
+                        # 读取失败不等于「模型为空」，独立分类避免误导排障方向
+                        logger.warning(
+                            f"[InputAction] 编辑器模型读取失败"
+                            f"（editor_model_unavailable）: {model_snapshot.describe()}"
+                        )
+                        return _result(
+                            False,
+                            error=(
+                                f"编辑器模型读取失败（editor_model_unavailable）: "
+                                f"{model_snapshot.describe()}"
+                            ),
+                            snapshot=model_snapshot,
+                        )
+                    logs.append(
+                        "editor_model_empty：DOM 已有文本但编辑器内部模型为空，"
+                        "点击发布会被组件静默吞掉"
+                    )
+                    logger.warning(
+                        f"[InputAction] 编辑器内部模型为空（editor_model_empty）: "
+                        f"{model_snapshot.describe()}"
+                    )
+                    if validated_params.model_fallback and target is not None:
+                        # 回退真实键盘输入：fill 只写 DOM，press_sequentially 会
+                        # 逐个字符派发 keydown/keypress/input/keyup，编辑器模型
+                        # 通常在这里才会真正更新。先清空 DOM，避免重复内容。
+                        logs.append(
+                            "回退真实键盘输入：fill('') + press_sequentially"
+                        )
+                        logger.info(
+                            f"[InputAction] 回退真实键盘输入，逐字符间隔="
+                            f"{validated_params.model_fallback_delay_ms}ms"
+                        )
+                        fallback_used = True
+                        await target.locator.fill("")
+                        await target.locator.press_sequentially(
+                            value,
+                            delay=validated_params.model_fallback_delay_ms,
+                        )
+                        # 部分编辑器在 input 事件里异步同步模型，留一个很短的观察窗
+                        await asyncio.sleep(0.2)
+                        model_snapshot = await _verify_model("键盘输入后")
+                    if model_snapshot is not None and model_snapshot.error:
+                        return _result(
+                            False,
+                            error=(
+                                f"编辑器模型读取失败（editor_model_unavailable）: "
+                                f"{model_snapshot.describe()}"
+                            ),
+                            snapshot=model_snapshot,
+                        )
+                    if model_snapshot is not None and not model_snapshot.ok:
+                        return _result(
+                            False,
+                            error=(
+                                f"编辑器模型为空（editor_model_empty）："
+                                f"fill 与真实键盘输入后内部模型仍为空，"
+                                f"禁止继续点击发布: {model_snapshot.describe()}"
+                            ),
+                            snapshot=model_snapshot,
+                        )
+
+            return _result(True, snapshot=model_snapshot)
 
         except Exception as e:
             logger.warning(f"[InputAction] 输入操作执行异常: {e}")
             return ActionResult(
                 success=False,
                 error=str(e),
+                data=InputResult(
+                    value_length=0,
+                    model_ok=False if model_locator is not None else True,
+                    model_value=_editor_model_value(model_snapshot),
+                    model_nodes_count=_editor_model_nodes_count(model_snapshot),
+                    model_fallback_used=fallback_used,
+                    model_error=_editor_model_error(model_snapshot) or str(e)[:200],
+                ),
+                logs=logs,
                 execution_time=time.time() - start_time,
                 action_id=self.metadata.id,
                 action_name=self.metadata.name,

@@ -30,6 +30,25 @@ class InputResult(SQLModel):
     """输入操作结果"""
 
     value_length: int = Field(default=0, description="输入文本长度")
+    model_ok: bool = Field(
+        default=True,
+        description=(
+            "编辑器内部模型是否非空（仅在配置 model_locator 时校验）；"
+            "默认 true 表示未做模型校验"
+        ),
+    )
+    model_value: str = Field(
+        default="", description="编辑器模型值的可辨识预览（如 inputValue 前缀）"
+    )
+    model_nodes_count: int = Field(
+        default=-1, description="编辑器模型 nodes 集合长度（未读取到时为 -1）"
+    )
+    model_fallback_used: bool = Field(
+        default=False, description="模型为空时是否回退过真实键盘输入"
+    )
+    model_error: str = Field(
+        default="", description="编辑器模型读取/校验失败原因（成功时为空）"
+    )
 
 
 class ScrollResult(SQLModel):
@@ -108,6 +127,13 @@ class WaitForResponseResult(SQLModel):
     response_url: str = Field(default="", description="命中的响应 URL")
     response_text: str = Field(
         default="", description="响应体文本（include_body=true 时提供，超长截断）"
+    )
+    response_code: int | None = Field(
+        default=None,
+        description="响应体 JSON 中的业务码 code（可解析时提供，如 -111）",
+    )
+    response_message: str = Field(
+        default="", description="响应体 JSON 中的 message（可解析时提供）"
     )
 
 

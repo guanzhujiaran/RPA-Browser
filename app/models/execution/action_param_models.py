@@ -385,6 +385,63 @@ class InputParams(ElementActionParams):
             "因此需要先规范化再输入。默认 false（保持旧行为）"
         ),
     )
+    model_locator: LocatorSpec | None = Field(
+        default=None,
+        description=(
+            "编辑器组件宿主定位器（可选）：输入后读取该元素上的内部模型属性，"
+            "确认编辑器真的接收了内容。典型场景：fill 已把文本写进 DOM，但自定义"
+            "编辑器（Web Component / 富文本）的内部模型仍为空，点击发布会被静默吞掉。"
+            "留空则不校验内部模型。"
+        ),
+    )
+    model_properties: list[str] = Field(
+        default_factory=lambda: ["inputValue", "nodes"],
+        max_length=10,
+        description=(
+            "编辑器内部模型属性名列表：优先按 inputValue 判定非空（字符串看长度），"
+            "没有该属性时任一属性非空即视为模型非空（数组 / NodeList 看 length）。"
+            "默认 inputValue / nodes"
+        ),
+    )
+    model_fallback: bool = Field(
+        default=True,
+        description=(
+            "内部模型为空时是否回退为真实键盘输入（清空后 press_sequentially）"
+            "并重新校验。仅在配置 model_locator 时生效"
+        ),
+    )
+    model_fallback_delay_ms: float = Field(
+        default=10,
+        ge=0,
+        le=1000,
+        description="回退键盘输入的逐字符间隔（毫秒），默认 10ms",
+    )
+
+    @model_validator(mode="after")
+    def check_model_properties(self) -> "InputParams":
+        """模型属性名必须是非空字符串，避免静默读不到任何东西。"""
+        if any(not str(name).strip() for name in self.model_properties):
+            raise ValueError("model_properties 中不允许出现空字符串")
+        return self
+
+    output_variables: ClassVar[list[VariableSpec]] = [
+        VariableSpec(name="value_length", type="number", description="输入文本长度"),
+        VariableSpec(
+            name="model_ok",
+            type="boolean",
+            description="编辑器内部模型是否非空（未配置 model_locator 时恒为 true）",
+        ),
+        VariableSpec(name="model_value", description="编辑器模型值预览（如 inputValue 前缀）"),
+        VariableSpec(
+            name="model_nodes_count", type="number", description="编辑器 nodes 集合长度"
+        ),
+        VariableSpec(
+            name="model_fallback_used",
+            type="boolean",
+            description="内部模型为空时是否回退过真实键盘输入",
+        ),
+        VariableSpec(name="model_error", description="模型读取/校验失败原因"),
+    ]
 
 
 class NavigateParams(BaseActionParams):
@@ -712,9 +769,40 @@ class WaitForResponseParams(BaseActionParams):
             "事件时兜底，不会重复提交"
         ),
     )
+    trigger_model_locator: LocatorSpec | None = Field(
+        default=None,
+        description=(
+            "触发点击前校验的编辑器组件宿主定位器（可选）：读取该元素上的内部模型"
+            "属性，模型为空时直接判失败（editor_model_empty）且**不点击**，"
+            "避免「DOM 有文本、编辑器模型为空」时发布被静默吞掉"
+        ),
+    )
+    trigger_model_properties: list[str] = Field(
+        default_factory=lambda: ["inputValue", "nodes"],
+        max_length=10,
+        description=(
+            "触发前校验的编辑器模型属性名列表：优先按 inputValue 判定非空，"
+            "没有该属性时任一属性非空即视为模型非空。默认 inputValue / nodes"
+        ),
+    )
+    captcha_locator: LocatorSpec | None = Field(
+        default=None,
+        description=(
+            "风控验证码定位器（可选）：点击前 / 点击后 / 等待超时前均探测，"
+            "命中可见元素时立即判失败并标记 captcha_required，不再重试点击。"
+            "选择器由动作 JSON 提供，动作本身不含任何站点判断"
+        ),
+    )
     timeout: float = Field(
         default=30000, ge=1000, le=300000, description="等待响应的超时时间（毫秒）"
     )
+
+    @model_validator(mode="after")
+    def check_trigger_model_properties(self) -> "WaitForResponseParams":
+        """模型属性名必须是非空字符串，避免静默读不到任何东西。"""
+        if any(not str(name).strip() for name in self.trigger_model_properties):
+            raise ValueError("trigger_model_properties 中不允许出现空字符串")
+        return self
 
     output_variables: ClassVar[list[VariableSpec]] = [
         VariableSpec(name="response_status", type="number", description="响应状态码"),
@@ -723,6 +811,14 @@ class WaitForResponseParams(BaseActionParams):
         VariableSpec(
             name="response_text",
             description="响应体文本（include_body=true 时提供，超长截断到 20000 字符）",
+        ),
+        VariableSpec(
+            name="response_code",
+            type="number",
+            description="响应体 JSON 中的业务码 code（可解析时提供）",
+        ),
+        VariableSpec(
+            name="response_message", description="响应体 JSON 中的 message（可解析时提供）"
         ),
     ]
 
