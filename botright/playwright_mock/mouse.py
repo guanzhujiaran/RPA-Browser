@@ -15,11 +15,46 @@ if TYPE_CHECKING:
     from . import Page
 
 
+#: 人工轨迹取样点数的上下限与密度。
+#:
+#: 每个取样点都是一次 ``Input.dispatchMouseEvent(mouseMoved)`` 往返，点数直接乘进
+#: 点击耗时：实测 B 站动态页 60fps 时 100 步移动要 1.7s，页面掉到 7fps 时约 15s
+#: （每次移动都要等渲染线程处理 hover/hit-test），这会把一次点击拖过墙钟上限。
+#: 因此点数按位移长度取值：曲线形状（贝塞尔 + 抖动）不变，只减少取样密度。
+_MIN_TRAJECTORY_POINTS = 6
+_MAX_TRAJECTORY_POINTS = 20
+_PIXELS_PER_POINT = 40.0
+
+
+def trajectory_point_count(
+    from_point: Tuple[int, int], to_point: Tuple[int, int]
+) -> int:
+    """按位移长度决定轨迹取样点数（短距离少量点、长距离最多 ``_MAX`` 点）。"""
+    distance = math.hypot(
+        float(to_point[0]) - float(from_point[0]),
+        float(to_point[1]) - float(from_point[1]),
+    )
+    return max(
+        _MIN_TRAJECTORY_POINTS,
+        min(_MAX_TRAJECTORY_POINTS, int(distance / _PIXELS_PER_POINT)),
+    )
+
+
 # From https://github.com/riflosnake/HumanCursor/blob/main/humancursor/utilities/human_curve_generator.py
 class HumanizeMouseTrajectory:
-    def __init__(self, from_point: Tuple[int, int], to_point: Tuple[int, int]) -> None:
+    def __init__(
+        self,
+        from_point: Tuple[int, int],
+        to_point: Tuple[int, int],
+        point_count: Optional[int] = None,
+    ) -> None:
         self.from_point = from_point
         self.to_point = to_point
+        self.point_count = (
+            point_count
+            if point_count and point_count >= 2
+            else trajectory_point_count(from_point, to_point)
+        )
         self.points = self.generate_curve()
 
     def easeOutQuad(self, n: float) -> float:
@@ -39,7 +74,7 @@ class HumanizeMouseTrajectory:
         )
         points = self.generate_points(internalKnots)
         points = self.distort_points(points, 1, 1, 0.5)
-        points = self.tween_points(points, 100)
+        points = self.tween_points(points, self.point_count)
         return points
 
     def generate_internal_knots(

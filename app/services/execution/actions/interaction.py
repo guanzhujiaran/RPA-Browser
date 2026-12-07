@@ -65,15 +65,6 @@ from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 from app.services.RPA_browser.session.page_health import is_crash_error, mark_crashed
 
 
-def _min_budget(*values: float | None) -> float | None:
-    """在若干预算里取最紧的那个（``None`` = 不限制，忽略）。
-
-    用于把「解析预算」和「动作剩余总预算」合并成实际生效的上限。
-    """
-    limits = [v for v in values if v is not None]
-    return min(limits) if limits else None
-
-
 class ClickAction(BaseAction[ClickParams]):
     """点击操作"""
 
@@ -114,21 +105,10 @@ class ClickAction(BaseAction[ClickParams]):
         )
         guard_config = ClickGuardConfig(
             timeout_ms=float(timeout),
-            wall_time_factor=float(validated_params.wall_time_factor),
             frame_probe_window_ms=float(validated_params.frame_probe_window_ms),
             frame_probe_ttl_seconds=float(validated_params.frame_probe_ttl_seconds),
             stall_policy=validated_params.frame_stall_policy,
         )
-
-        # 整个 click 动作（解析 + 点击）共用一份墙钟预算：拆成两段各自限额时，
-        # 「解析 3s + 点击 6s」会跑出 9s，超过验收口径的 timeout × 1.5。
-        action_mono_started = time.monotonic()
-        total_budget = guard_config.wall_timeout_seconds
-
-        def _remaining_budget() -> float | None:
-            if total_budget is None:
-                return None
-            return max(0.0, total_budget - (time.monotonic() - action_mono_started))
 
         try:
             if locator_spec is not None:
@@ -138,9 +118,9 @@ class ClickAction(BaseAction[ClickParams]):
                     if validated_params.actionability_check and not force
                     else None
                 )
-                # 解析阶段同样要设上限：渲染进程冻结时 ``locator.wait_for`` /
+                # 解析阶段要设上限：渲染进程冻结时 ``locator.wait_for`` /
                 # ``is_visible`` 这类 in-page 调用会一直不返回（实测有 4 分钟零日志
-                # 的静默挂死），仅靠后面的墙钟护栏兜不住。
+                # 的静默挂死）。
                 resolve_task = asyncio.ensure_future(
                     resolve_or_skip(
                         self.page,
@@ -154,10 +134,7 @@ class ClickAction(BaseAction[ClickParams]):
                 )
                 # 超时即弃管：Playwright 调用被取消后可能不返回，不能 await 它
                 if not await wait_bounded(
-                    resolve_task,
-                    _min_budget(
-                        resolve_budget_seconds(timeout), _remaining_budget()
-                    ),
+                    resolve_task, resolve_budget_seconds(timeout)
                 ):
                     raise ClickTimeoutError(
                         f"元素解析超出预算（{timeout:.0f}ms + 宽限），页面疑似冻结或无响应"
@@ -173,7 +150,7 @@ class ClickAction(BaseAction[ClickParams]):
                         action_name=self.metadata.name,
                     )
                 logger.info(
-                    f"[ClickAction] 命中={target.description} 预算={guard_config.describe_budget()}"
+                    f"[ClickAction] 命中={target.description}（{guard_config.describe()}）"
                 )
 
                 outcome = await guarded_click(
@@ -182,16 +159,11 @@ class ClickAction(BaseAction[ClickParams]):
                     click_options,
                     guard_config,
                     double=click_count == 2,
-                    budget_seconds=_remaining_budget(),
                 )
                 logs: list[str] = []
                 if outcome.forced:
                     logs.append(
                         f"{FRAME_STALLED_MARKER}: 页面未产帧，已跳过稳定性等待（force）完成点击"
-                    )
-                if outcome.retried_after_timeout:
-                    logs.append(
-                        "点击超时（确认鼠标事件未派发）后按 force 重试一次，本次成功"
                     )
             else:
                 if position is None:
@@ -229,7 +201,7 @@ class ClickAction(BaseAction[ClickParams]):
                 action_name=self.metadata.name,
             )
         except ClickTimeoutError as e:
-            logger.warning(f"[ClickAction] 点击超出墙钟上限: {e}")
+            logger.warning(f"[ClickAction] 点击失败: {e}")
             return ActionResult(
                 success=False,
                 error=str(e),
@@ -239,7 +211,7 @@ class ClickAction(BaseAction[ClickParams]):
                 action_name=self.metadata.name,
             )
         except PlaywrightTimeoutError as e:
-            # Playwright 自己的 actionability 超时（在墙钟预算内）：给出可诊断分类
+            # Playwright 自己的 actionability 超时：给出可诊断分类
             kind = classify_element_failure(str(e))
             logger.warning(f"[ClickAction] 点击失败（{kind.value}）: {e}")
             return ActionResult(

@@ -106,10 +106,10 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
     action_type: BuiltinActionType = BuiltinActionType.WAIT_FOR_RESPONSE
     params: WaitForResponseParams
 
-    # 本动作的时长结构是「触发解析 + 触发点击 + 等响应（+1 次重试）」，各段都已
-    # 有明确上限（trigger_timeout / 1.5× / params.timeout），而 ``params.timeout``
-    # 只是「等响应」那一段的时长。套用统一的 params.timeout×1.5 上限会把正常
-    # 的重试路径误杀，所以这里关掉通用上限，交给内部预算收口。
+    # 本动作的时长结构是「触发解析 + 触发点击 + 等响应（+1 次重试）」，各段都有自己的
+    # 上限（trigger_timeout / params.timeout），而 ``params.timeout`` 只是「等响应」
+    # 那一段。套用统一的 params.timeout×倍率 上限会把正常重试路径误杀，因此关掉
+    # 动作级墙钟，由各段（``wait_bounded``）自己收口。
     guard_wall_clock: bool = False
 
     async def _execute(self) -> ActionResult[WaitForResponseResult]:
@@ -167,7 +167,6 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             )
         trigger_guard = ClickGuardConfig(
             timeout_ms=float(params.trigger_timeout),
-            wall_time_factor=float(params.trigger_wall_time_factor),
             stall_policy=params.trigger_frame_stall_policy,
         )
         trigger_options = ClickOptions(force=False)
@@ -261,7 +260,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                             return self._fail(start_time, error=str(exc), logs=[str(exc)])
                         except ClickTimeoutError as exc:
                             logger.warning(
-                                f"[WaitForResponseAction] 触发点击超出墙钟上限: {trigger_desc}"
+                                f"[WaitForResponseAction] 触发点击失败: {trigger_desc}"
                             )
                             return self._fail(start_time, error=str(exc), logs=[str(exc)])
                         trigger_done = True

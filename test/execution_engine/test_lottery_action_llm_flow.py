@@ -96,6 +96,8 @@ def _build_scope(items_count: int = 4) -> Scope:
         "editor_text": "",
         # 发布后重新读取的编辑器文本（本轮重试块的日志里引用）
         "editor_after": "",
+        # 输入前清空旧草稿后的校验值（2026-12-07 新增的第一步清空）
+        "editor_clear_text": "",
         "latest_comment_users_text": "",
         "captcha_shown": "false",
         "share_closed": "true",
@@ -103,6 +105,7 @@ def _build_scope(items_count: int = 4) -> Scope:
         # wait_for_response 的默认入参/出参（动作 JSON 里 input_vars 声明为 false）
         "reply_ok": False,
         "reply_status": "",
+        "reply_body": "",
         "action_like": "",
         "is_login": "true",
         "page_ok": "true",

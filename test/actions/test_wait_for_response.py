@@ -366,7 +366,8 @@ class TestWaitForResponseAction:
 
 
 #: 发布按钮「慢但正常」：入场动画 5s 才停稳，Playwright 的可操作性轮询要等它稳定。
-#: 这正是实测失败形态（B站发布按钮点击耗时 4.5~7.5s，远超 3000ms×1.5 的墙钟上限）。
+#: 这正是实测失败形态（B站发布按钮点击耗时 4.5~7.5s，早期被 3000ms×1.5 的点击
+#: 预算提前掐断 → 误判成「鼠标事件未派发」；该预算已删除）。
 _SLOW_SETTLING_PUBLISH_HTML = """
 <html><body>
   <style>
@@ -382,7 +383,7 @@ _SLOW_SETTLING_PUBLISH_HTML = """
 
 
 class TestSlowPublishTrigger:
-    """触发点击的墙钟预算必须覆盖「页面在渲染、但可操作性迟迟不满足」的慢点击"""
+    """「页面在渲染、但可操作性迟迟不满足」的慢点击必须能正常完成"""
 
     @pytest.fixture(autouse=True)
     def setup(self, page: Page):
@@ -396,7 +397,7 @@ class TestSlowPublishTrigger:
         await self.page.route("**/x/v2/reply/add**", _handler)
         await self.page.set_content(_SLOW_SETTLING_PUBLISH_HTML)
 
-    async def _run(self, trigger_timeout: float, wall_factor: float = 1.5):
+    async def _run(self, trigger_timeout: float):
         from app.services.execution.actions.wait_for_response import (
             WaitForResponseAction,
         )
@@ -411,7 +412,6 @@ class TestSlowPublishTrigger:
                 method=HttpMethodEnum.POST,
                 trigger_locator=LocatorSpec(value="#pub"),
                 trigger_timeout=trigger_timeout,
-                trigger_wall_time_factor=wall_factor,
                 timeout=8000,
             ),
         )
@@ -419,7 +419,7 @@ class TestSlowPublishTrigger:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_budget_8000_lets_slow_publish_click_through(self):
-        """预算 8000ms（墙钟 12s）覆盖 5s 级别的慢点击：请求正常发出并命中"""
+        """5s 级别的慢点击不再被任何「timeout × 倍率」预算提前掐断：请求正常发出并命中"""
         await self._prepare()
 
         result = await self._run(trigger_timeout=8000)
@@ -428,21 +428,3 @@ class TestSlowPublishTrigger:
         assert result.data.response_status == 200
         assert result.execution_time > 5.0, "点击确实很慢，不是碰巧即时完成"
 
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_wall_clock_timeout_reports_effective_budget_and_dispatch(self):
-        """墙钟收口时：文案报本次生效预算，并标注鼠标事件是否已派发
-
-        这里把倍率压到 0.5（墙钟 1.5s < 点击自带的 3000ms），复现「Playwright
-        自己的 timeout 不生效、由护栏收口」的形态。
-        """
-        await self._prepare()
-
-        result = await self._run(trigger_timeout=3000, wall_factor=0.5)
-
-        assert not result.success
-        error = result.error or ""
-        assert "点击实际耗时" in error
-        # 生效预算必须与 elapsed 同一量级（旧文案会报配置的 4.50s，与 1.6s 矛盾）
-        assert "1.50s 墙钟上限" in error
-        assert "鼠标事件未派发" in error
-        assert result.execution_time >= 1.5

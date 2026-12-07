@@ -331,21 +331,12 @@ class ClickParams(MouseActionParams):
             "force=true 时本项被忽略（force 语义就是跳过可操作性检查）"
         ),
     )
-    wall_time_factor: float = Field(
-        default=1.5,
-        ge=0,
-        le=10,
-        description=(
-            "点击**实际耗时上限**相对 timeout 的倍率：超过 timeout×倍率即判失败，"
-            "不再无限空转。0 表示不设墙钟上限（保持旧行为）"
-        ),
-    )
     frame_stall_policy: FrameStallPolicyEnum = Field(
         default=FrameStallPolicyEnum.FORCE,
         description=(
             "点击前探测到「页面未产帧」（rAF 不推进）时的策略："
             "force=跳过 actionability（rAF 无关）直接点并记 page_frame_stalled 告警；"
-            "fail=直接判失败；ignore=不做帧探测（只受墙钟上限约束）"
+            "fail=直接判失败；ignore=不做帧探测"
         ),
     )
     frame_probe_window_ms: float = Field(
@@ -695,16 +686,6 @@ class WaitForResponseParams(BaseActionParams):
         ge=0,
         le=30000,
         description="两次触发重试之间的等待（毫秒），仅 trigger_retries>0 时生效",
-    )
-    trigger_wall_time_factor: float = Field(
-        default=1.5,
-        ge=0,
-        le=10,
-        description=(
-            "触发点击的**实际耗时上限**相对 trigger_timeout 的倍率：超过即判失败，"
-            "不再无限空转（页面未产帧时 Playwright 的可操作性轮询会长时间不返回）。"
-            "0 表示不设墙钟上限"
-        ),
     )
     trigger_frame_stall_policy: FrameStallPolicyEnum = Field(
         default=FrameStallPolicyEnum.FORCE,

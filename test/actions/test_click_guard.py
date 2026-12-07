@@ -1,12 +1,13 @@
 """点击护栏（墙钟上限 / 未产帧识别）单测（真实 chromium，离线页面）
 
-覆盖三类通用机制：
+覆盖两类通用机制：
 
 1. ``probe_frame_progress``：用 ``setTimeout`` 收尾的帧探测，页面在产帧时不误判；
 2. 点击前探测到「页面未产帧」→ 按策略 ``force``（跳过 actionability 直接点）
-   或 ``fail``（直接判失败，错误带 ``page_frame_stalled``）；
-3. 墙钟上限：不管页面是否产帧、Playwright 自己的 timeout 是否生效，
-   实际耗时都不超过 ``timeout × 倍率``。
+   或 ``fail``（直接判失败，错误带 ``page_frame_stalled``）。
+
+点击本身不设墙钟上限（``timeout × 倍率`` 会把「页面慢」误判成「鼠标事件未派发」），
+长时间挂死由动作层的统一兜底收口。
 
 「未产帧」用 monkeypatch 模拟：真实环境里 rAF 不触发只发生在 Xvfb / 页面被遮挡时，
 无头测试环境无法稳定复现；配合「永不稳定的元素」（CSS 动画持续移动）即可验证
@@ -23,13 +24,12 @@ import pytest
 from playwright.async_api import Page
 
 from app.models.execution.action_params import ClickParams
-from app.models.execution.enums import ClickDispatchStateEnum, FrameStallPolicyEnum
+from app.models.execution.enums import FrameStallPolicyEnum
 from app.services.RPA_browser.session.page_health import FrameProgress, probe_frame_progress
 from app.services.execution import click_guard
 from app.services.execution.click_guard import (
     ClickGuardConfig,
     ClickOptions,
-    ClickTimeoutError,
     PageFrameStalledError,
     guarded_click,
     invalidate_frame_state,
@@ -80,23 +80,6 @@ class _FrozenPage:
 
     async def evaluate(self, *args, **kwargs):
         await asyncio.sleep(60)
-
-
-@dataclass(frozen=True)
-class _HangingClickOptions(ClickOptions):
-    """永远不返回的点击（模拟「Playwright 自己的 timeout 也不生效」）。"""
-
-    async def run(self, locator, *, timeout_ms: float, force: bool | None = None, double: bool = False) -> None:
-        await asyncio.sleep(3600)
-
-
-@dataclass(frozen=True)
-class _DispatchedThenHangingOptions(ClickOptions):
-    """先派发鼠标事件、再永远不返回（模拟「点了但动作没结束」）。"""
-
-    async def run(self, locator, *, timeout_ms: float, force: bool | None = None, double: bool = False) -> None:
-        await locator.dispatch_event("mousedown")
-        await asyncio.sleep(3600)
 
 
 @pytest.fixture(autouse=True)
@@ -255,29 +238,6 @@ class TestGuardedClick:
         assert outcome.frame_progress.timed_out is True
         assert await self.page.evaluate("window.__clicked") == 1
 
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_wall_clock_cap_bounds_hanging_click(self):
-        """点击永不返回（Playwright 自身 timeout 也失效）时，墙钟上限必须兜底"""
-        await self._load(_STATIC_BUTTON_HTML)
-        started = time.monotonic()
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _HangingClickOptions(),
-                ClickGuardConfig(
-                    timeout_ms=1000,
-                    wall_time_factor=1.5,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                ),
-            )
-
-        elapsed = time.monotonic() - started
-        assert 1.4 <= elapsed < 2.5, f"墙钟上限应 ≈1.5s，实际 {elapsed:.2f}s"
-        assert exc.value.elapsed_seconds > 0
-
-
 class TestClickActionGuard:
     """ClickAction 接上护栏后的行为"""
 
@@ -337,218 +297,3 @@ class TestClickActionGuard:
         assert result.success is True
         assert any(click_guard.FRAME_STALLED_MARKER in line for line in result.logs)
         assert await self.page.evaluate("window.__clicked") == 1
-
-
-class TestRemainingBudget:
-    """「解析 + 点击」共用一份预算（验收口径：动作总时长 ≤ timeout × 1.5）"""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, page: Page):
-        self.page = page
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_remaining_budget_overrides_config(self):
-        """动作层传入剩余预算时，以剩余预算为准（解析已经花掉的不再重复计时）"""
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-        started = time.monotonic()
-
-        with pytest.raises(ClickTimeoutError):
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _HangingClickOptions(),
-                ClickGuardConfig(
-                    timeout_ms=30000,
-                    wall_time_factor=1.5,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                ),
-                budget_seconds=0.8,
-            )
-
-        assert time.monotonic() - started < 1.6, "应按传入的剩余预算收口"
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_zero_remaining_budget_fails_immediately(self):
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-
-        with pytest.raises(ClickTimeoutError):
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                ClickOptions(),
-                ClickGuardConfig(timeout_ms=5000),
-                budget_seconds=0.0,
-            )
-
-
-def test_min_budget_picks_tightest():
-    from app.services.execution.actions.interaction import _min_budget
-
-    assert _min_budget(6.5, 2.0) == 2.0
-    assert _min_budget(None, 2.0) == 2.0
-    assert _min_budget(None, None) is None
-
-
-class TestDispatchState:
-    """超时后「鼠标事件是否已派发」的判定（决定能不能安全重试）"""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, page: Page):
-        self.page = page
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_not_dispatched_when_no_mouse_event(self):
-        """点击压根没发出鼠标事件：判定未派发（可安全重试）"""
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _HangingClickOptions(),
-                ClickGuardConfig(
-                    timeout_ms=1000,
-                    wall_time_factor=1.0,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                ),
-            )
-
-        assert exc.value.dispatch_state is ClickDispatchStateEnum.NOT_DISPATCHED
-        assert "鼠标事件未派发" in str(exc.value)
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_dispatched_when_mouse_event_seen(self):
-        """已经派发过鼠标事件：判定已派发（不可重试，重试会重复点击）"""
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _DispatchedThenHangingOptions(),
-                ClickGuardConfig(
-                    timeout_ms=1000,
-                    wall_time_factor=1.0,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                ),
-            )
-
-        assert exc.value.dispatch_state is ClickDispatchStateEnum.DISPATCHED
-        assert "鼠标事件已派发" in str(exc.value)
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_probe_disabled_reports_unknown(self):
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _HangingClickOptions(),
-                ClickGuardConfig(
-                    timeout_ms=1000,
-                    wall_time_factor=1.0,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                    dispatch_probe=False,
-                ),
-            )
-
-        assert exc.value.dispatch_state is ClickDispatchStateEnum.UNKNOWN
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_retry_only_when_confirmed_undispatched(self):
-        """确认未派发才重试；重试仍然超时后错误里要写明重试过"""
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-        started = time.monotonic()
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _HangingClickOptions(),
-                ClickGuardConfig(
-                    timeout_ms=500,
-                    wall_time_factor=1.0,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                    retry_undispatched_force=True,
-                ),
-            )
-
-        elapsed = time.monotonic() - started
-        assert "已按未派发重试 1 次" in str(exc.value)
-        assert 0.8 <= elapsed < 3.0, f"应重试一次（≈1.0s），实际 {elapsed:.2f}s"
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_no_retry_when_already_dispatched(self):
-        """已派发的点击绝不能重试（会重复评论 / 重复点赞）"""
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-        started = time.monotonic()
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _DispatchedThenHangingOptions(),
-                ClickGuardConfig(
-                    timeout_ms=500,
-                    wall_time_factor=1.0,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                    retry_undispatched_force=True,
-                ),
-            )
-
-        elapsed = time.monotonic() - started
-        assert "已按未派发重试" not in str(exc.value)
-        assert elapsed < 1.6, f"已派发不得重试，实际 {elapsed:.2f}s"
-
-
-class TestTimeoutBudgetNote:
-    """超时文案必须报**实际生效预算**（不能出现「7.28s 超过 7.50s」）"""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, page: Page):
-        self.page = page
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_reports_remaining_budget_not_config_wall(self):
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _HangingClickOptions(),
-                ClickGuardConfig(
-                    timeout_ms=30000,
-                    wall_time_factor=1.5,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                    dispatch_probe=False,
-                ),
-                budget_seconds=0.6,
-            )
-
-        message = str(exc.value)
-        # 报的是本次实际生效预算（0.60s），而不是配置的 45s 墙钟上限
-        assert "超过生效预算 0.60s" in message
-        assert exc.value.elapsed_seconds >= 0.6
-
-    @pytest.mark.asyncio(loop_scope="session")
-    async def test_reports_config_wall_when_budget_is_full(self):
-        await self.page.set_content(_STATIC_BUTTON_HTML)
-
-        with pytest.raises(ClickTimeoutError) as exc:
-            await guarded_click(
-                self.page,
-                self.page.locator("#go"),
-                _HangingClickOptions(),
-                ClickGuardConfig(
-                    timeout_ms=1000,
-                    wall_time_factor=1.5,
-                    stall_policy=FrameStallPolicyEnum.IGNORE,
-                    dispatch_probe=False,
-                ),
-            )
-
-        message = str(exc.value)
-        assert "timeout=1000ms × 1.50" in message
-        assert "生效预算" not in message

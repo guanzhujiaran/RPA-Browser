@@ -1268,7 +1268,8 @@
               "llm_reply_role": "",
               "up_name": "",
               "dyn_content": "",
-              "record_note": ""
+              "record_note": "",
+              "editor_clear_text": ""
             }
           },
           {
@@ -2338,6 +2339,84 @@
                         "action_type": "print"
                       },
                       {
+                        "params": {
+                          "locator": {
+                            "value": ".brt-editor:visible"
+                          },
+                          "timeout": 5000
+                        },
+                        "action_id": "click",
+                        "action_type": "click",
+                        "on_error": "continue"
+                      },
+                      {
+                        "params": {
+                          "key": "Control+A",
+                          "timeout": 5000
+                        },
+                        "action_id": "press",
+                        "action_type": "press",
+                        "on_error": "continue"
+                      },
+                      {
+                        "params": {
+                          "key": "Delete",
+                          "timeout": 5000
+                        },
+                        "action_id": "press",
+                        "action_type": "press",
+                        "on_error": "continue"
+                      },
+                      {
+                        "params": {
+                          "timeout": 500
+                        },
+                        "action_id": "wait",
+                        "action_type": "wait"
+                      },
+                      {
+                        "params": {
+                          "locator": {
+                            "value": ".brt-editor:visible"
+                          },
+                          "timeout": 5000,
+                          "fail_on_empty": false
+                        },
+                        "action_id": "get_text",
+                        "action_type": "get_text",
+                        "output_vars": [
+                          "editor_clear_text"
+                        ],
+                        "on_error": "continue"
+                      },
+                      {
+                        "params": {
+                          "expression": "editor_clear_text != ''",
+                          "TrueBranch": [
+                            {
+                              "params": {
+                                "message": "【第三方评论抽奖】评论输入前清空旧草稿未生效，输入框仍有内容（将由严格校验决定是否发布）：dynId={{oth_item.dynId}} 残留={{editor_clear_text}}",
+                                "log": {
+                                  "enabled": true,
+                                  "record_params": false,
+                                  "record_result": true,
+                                  "record_variables": false,
+                                  "only_on_error": false,
+                                  "max_payload_length": 4000
+                                }
+                              },
+                              "action_id": "print",
+                              "action_type": "print",
+                              "on_error": "continue"
+                            }
+                          ],
+                          "FalseBranch": []
+                        },
+                        "action_id": "if_else",
+                        "action_type": "if_else",
+                        "on_error": "continue"
+                      },
+                      {
                         "retry": 1,
                         "params": {
                           "value": "{{comment_text}}",
@@ -2375,254 +2454,18 @@
                       },
                       {
                         "params": {
-                          "expression": "editor_text != '' and (comment_text in editor_text or editor_text in comment_text)",
-                          "TrueBranch": [],
-                          "FalseBranch": [
-                            {
-                              "params": {
-                                "message": "【第三方评论抽奖】评论输入框内容与预期不一致，重填：dynId={{oth_item.dynId}} 期望={{comment_text}} 实际={{editor_text}}",
-                                "log": {
-                                  "enabled": true,
-                                  "record_params": false,
-                                  "record_result": true,
-                                  "record_variables": false,
-                                  "only_on_error": false,
-                                  "max_payload_length": 4000
-                                }
-                              },
-                              "action_id": "print",
-                              "action_type": "print"
-                            },
-                            {
-                              "retry": 1,
-                              "params": {
-                                "value": "{{comment_text}}",
-                                "timeout": 5000,
-                                "locator": {
-                                  "value": ".brt-editor:visible"
-                                },
-                                "trim": true
-                              },
-                              "action_id": "input",
-                              "action_type": "input",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "timeout": 800
-                              },
-                              "action_id": "wait",
-                              "action_type": "wait"
-                            },
-                            {
-                              "params": {
-                                "locator": {
-                                  "value": ".brt-editor:visible"
-                                },
-                                "timeout": 5000,
-                                "fail_on_empty": false
-                              },
-                              "action_id": "get_text",
-                              "action_type": "get_text",
-                              "output_vars": [
-                                "editor_text",
-                                "editor_text_list"
-                              ],
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "expression": "editor_text != '' and (comment_text in editor_text or editor_text in comment_text)",
-                                "TrueBranch": [],
-                                "FalseBranch": [
-                                  {
-                                    "params": {
-                                      "message": "【第三方评论抽奖】重填后评论输入框仍不一致，继续发布并由可见性校验兜底：dynId={{oth_item.dynId}} 期望={{comment_text}} 实际={{editor_text}}",
-                                      "log": {
-                                        "enabled": true,
-                                        "record_params": false,
-                                        "record_result": true,
-                                        "record_variables": false,
-                                        "only_on_error": false,
-                                        "max_payload_length": 4000
-                                      }
-                                    },
-                                    "action_id": "print",
-                                    "action_type": "print"
-                                  }
-                                ]
-                              },
-                              "action_id": "if_else",
-                              "action_type": "if_else",
-                              "on_error": "continue"
-                            }
-                          ]
-                        },
-                        "action_id": "if_else",
-                        "action_type": "if_else",
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "state": "visible",
-                          "locator": {
-                            "value": "bili-comments #pub button.active"
-                          },
-                          "timeout": 6000
-                        },
-                        "action_id": "wait",
-                        "action_type": "wait",
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "url_pattern": "**/x/v2/reply/add**",
-                          "pattern_type": "glob",
-                          "method": "POST",
-                          "include_body": true,
-                          "trigger_locator": {
-                            "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
-                          },
-                          "trigger_timeout": 8000,
-                          "timeout": 8000,
-                          "trigger_retries": 1,
-                          "trigger_retry_interval": 2000
-                        },
-                        "action_id": "wait_for_response",
-                        "action_type": "wait_for_response",
-                        "on_error": "continue",
-                        "input_vars": {
-                          "reply_ok": false,
-                          "reply_status": 0,
-                          "reply_url": "",
-                          "reply_body": "",
-                          "editor_after": ""
-                        },
-                        "output_vars": [
-                          "reply_status",
-                          "reply_ok",
-                          "reply_url",
-                          "reply_body"
-                        ]
-                      },
-                      {
-                        "params": {
-                          "timeout": 1500
-                        },
-                        "action_id": "wait",
-                        "action_type": "wait"
-                      },
-                      {
-                        "params": {
-                          "locator": {
-                            "value": ".brt-editor:visible"
-                          },
-                          "timeout": 5000,
-                          "fail_on_empty": false
-                        },
-                        "action_id": "get_text",
-                        "action_type": "get_text",
-                        "output_vars": [
-                          "editor_after"
-                        ],
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "expression": "reply_ok == false and editor_after != ''",
+                          "expression": "editor_text == comment_text",
                           "TrueBranch": [
                             {
                               "params": {
-                                "message": "【第三方评论抽奖】发布按钮点击后未收到评论接口响应，本轮重试 1/2（重新键入再发布）：dynId={{oth_item.dynId}} 期望={{comment_text}} 输入框={{editor_after}}",
-                                "log": {
-                                  "enabled": true,
-                                  "record_params": false,
-                                  "record_result": true,
-                                  "record_variables": false,
-                                  "only_on_error": false,
-                                  "max_payload_length": 4000
-                                }
-                              },
-                              "action_id": "print",
-                              "action_type": "print",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
+                                "state": "visible",
                                 "locator": {
-                                  "value": ".brt-editor:visible"
+                                  "value": "bili-comments #pub button.active"
                                 },
-                                "timeout": 5000
-                              },
-                              "action_id": "click",
-                              "action_type": "click",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "key": "Control+A",
-                                "timeout": 5000
-                              },
-                              "action_id": "press",
-                              "action_type": "press",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "key": "Delete",
-                                "timeout": 5000
-                              },
-                              "action_id": "press",
-                              "action_type": "press",
-                              "on_error": "continue"
-                            },
-                            {
-                              "retry": 1,
-                              "params": {
-                                "value": "{{comment_text}}",
-                                "timeout": 5000,
-                                "trim": true
-                              },
-                              "action_id": "input",
-                              "action_type": "input",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "timeout": 800
+                                "timeout": 6000
                               },
                               "action_id": "wait",
-                              "action_type": "wait"
-                            },
-                            {
-                              "params": {
-                                "locator": {
-                                  "value": ".brt-editor:visible"
-                                },
-                                "timeout": 5000,
-                                "fail_on_empty": false
-                              },
-                              "action_id": "get_text",
-                              "action_type": "get_text",
-                              "output_vars": [
-                                "editor_text"
-                              ],
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "message": "【第三方评论抽奖】本轮重试已重新键入评论：dynId={{oth_item.dynId}} 重填后输入框={{editor_text}}",
-                                "log": {
-                                  "enabled": true,
-                                  "record_params": false,
-                                  "record_result": true,
-                                  "record_variables": false,
-                                  "only_on_error": false,
-                                  "max_payload_length": 4000
-                                }
-                              },
-                              "action_id": "print",
-                              "action_type": "print",
+                              "action_type": "wait",
                               "on_error": "continue"
                             },
                             {
@@ -2637,7 +2480,7 @@
                                 "trigger_timeout": 8000,
                                 "timeout": 8000,
                                 "trigger_retries": 1,
-                                "trigger_retry_interval": 1500
+                                "trigger_retry_interval": 2000
                               },
                               "action_id": "wait_for_response",
                               "action_type": "wait_for_response",
@@ -2680,11 +2523,27 @@
                             },
                             {
                               "params": {
+                                "message": "【第三方评论抽奖】评论接口响应：status={{reply_status}} ok={{reply_ok}} body={{reply_body}}",
+                                "log": {
+                                  "enabled": true,
+                                  "record_params": false,
+                                  "record_result": true,
+                                  "record_variables": false,
+                                  "only_on_error": false,
+                                  "max_payload_length": 600
+                                }
+                              },
+                              "action_id": "print",
+                              "action_type": "print",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
                                 "expression": "reply_ok == false and editor_after != ''",
                                 "TrueBranch": [
                                   {
                                     "params": {
-                                      "message": "【第三方评论抽奖】第 1 次重试仍未发出评论请求，本轮第 2 次重试（刷新页面后重填）：dynId={{oth_item.dynId}} 期望={{comment_text}}",
+                                      "message": "【第三方评论抽奖】发布按钮点击后未收到评论接口响应，本轮重试 1/2（重新键入再发布）：dynId={{oth_item.dynId}} 期望={{comment_text}} 输入框={{editor_after}}",
                                       "log": {
                                         "enabled": true,
                                         "record_params": false,
@@ -2699,55 +2558,39 @@
                                     "on_error": "continue"
                                   },
                                   {
-                                    "retry": 1,
-                                    "params": {
-                                      "url": "{{oth_item.dynamicUrl}}",
-                                      "timeout": 30000,
-                                      "wait_until": "domcontentloaded"
-                                    },
-                                    "action_id": "navigate",
-                                    "action_type": "navigate",
-                                    "on_error": "continue"
-                                  },
-                                  {
                                     "params": {
                                       "locator": {
-                                        "value": ".side-toolbar__action.forward"
+                                        "value": ".brt-editor:visible"
                                       },
-                                      "state": "visible",
-                                      "timeout": 15000
+                                      "timeout": 5000
                                     },
-                                    "action_id": "wait",
-                                    "action_type": "wait",
+                                    "action_id": "click",
+                                    "action_type": "click",
                                     "on_error": "continue"
                                   },
                                   {
                                     "params": {
-                                      "locator": {
-                                        "value": "bili-comments bili-comment-thread-renderer"
-                                      },
-                                      "state": "visible",
-                                      "timeout": 15000
+                                      "key": "Control+A",
+                                      "timeout": 5000
                                     },
-                                    "action_id": "wait",
-                                    "action_type": "wait",
+                                    "action_id": "press",
+                                    "action_type": "press",
                                     "on_error": "continue"
                                   },
                                   {
                                     "params": {
-                                      "timeout": 2000
+                                      "key": "Delete",
+                                      "timeout": 5000
                                     },
-                                    "action_id": "wait",
-                                    "action_type": "wait"
+                                    "action_id": "press",
+                                    "action_type": "press",
+                                    "on_error": "continue"
                                   },
                                   {
                                     "retry": 1,
                                     "params": {
                                       "value": "{{comment_text}}",
                                       "timeout": 5000,
-                                      "locator": {
-                                        "value": ".brt-editor:visible"
-                                      },
                                       "trim": true
                                     },
                                     "action_id": "input",
@@ -2778,7 +2621,7 @@
                                   },
                                   {
                                     "params": {
-                                      "message": "【第三方评论抽奖】刷新后评论输入框内容={{editor_text}}（第 2 次重试准备发布）",
+                                      "message": "【第三方评论抽奖】本轮重试已重新键入评论：dynId={{oth_item.dynId}} 重填后输入框={{editor_text}}",
                                       "log": {
                                         "enabled": true,
                                         "record_params": false,
@@ -2844,114 +2687,186 @@
                                       "editor_after"
                                     ],
                                     "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "reply_ok == false and editor_after != ''",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "message": "【第三方评论抽奖】第 1 次重试仍未发出评论请求，本轮第 2 次重试（刷新页面后重填）：dynId={{oth_item.dynId}} 期望={{comment_text}}",
+                                            "log": {
+                                              "enabled": true,
+                                              "record_params": false,
+                                              "record_result": true,
+                                              "record_variables": false,
+                                              "only_on_error": false,
+                                              "max_payload_length": 4000
+                                            }
+                                          },
+                                          "action_id": "print",
+                                          "action_type": "print",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "retry": 1,
+                                          "params": {
+                                            "url": "{{oth_item.dynamicUrl}}",
+                                            "timeout": 30000,
+                                            "wait_until": "domcontentloaded"
+                                          },
+                                          "action_id": "navigate",
+                                          "action_type": "navigate",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".side-toolbar__action.forward"
+                                            },
+                                            "state": "visible",
+                                            "timeout": 15000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": "bili-comments bili-comment-thread-renderer"
+                                            },
+                                            "state": "visible",
+                                            "timeout": 15000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "timeout": 2000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait"
+                                        },
+                                        {
+                                          "retry": 1,
+                                          "params": {
+                                            "value": "{{comment_text}}",
+                                            "timeout": 5000,
+                                            "locator": {
+                                              "value": ".brt-editor:visible"
+                                            },
+                                            "trim": true
+                                          },
+                                          "action_id": "input",
+                                          "action_type": "input",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "timeout": 800
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".brt-editor:visible"
+                                            },
+                                            "timeout": 5000,
+                                            "fail_on_empty": false
+                                          },
+                                          "action_id": "get_text",
+                                          "action_type": "get_text",
+                                          "output_vars": [
+                                            "editor_text"
+                                          ],
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "message": "【第三方评论抽奖】刷新后评论输入框内容={{editor_text}}（第 2 次重试准备发布）",
+                                            "log": {
+                                              "enabled": true,
+                                              "record_params": false,
+                                              "record_result": true,
+                                              "record_variables": false,
+                                              "only_on_error": false,
+                                              "max_payload_length": 4000
+                                            }
+                                          },
+                                          "action_id": "print",
+                                          "action_type": "print",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "url_pattern": "**/x/v2/reply/add**",
+                                            "pattern_type": "glob",
+                                            "method": "POST",
+                                            "include_body": true,
+                                            "trigger_locator": {
+                                              "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
+                                            },
+                                            "trigger_timeout": 8000,
+                                            "timeout": 8000,
+                                            "trigger_retries": 1,
+                                            "trigger_retry_interval": 1500
+                                          },
+                                          "action_id": "wait_for_response",
+                                          "action_type": "wait_for_response",
+                                          "on_error": "continue",
+                                          "input_vars": {
+                                            "reply_ok": false,
+                                            "reply_status": 0,
+                                            "reply_url": "",
+                                            "reply_body": "",
+                                            "editor_after": ""
+                                          },
+                                          "output_vars": [
+                                            "reply_status",
+                                            "reply_ok",
+                                            "reply_url",
+                                            "reply_body"
+                                          ]
+                                        },
+                                        {
+                                          "params": {
+                                            "timeout": 1500
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".brt-editor:visible"
+                                            },
+                                            "timeout": 5000,
+                                            "fail_on_empty": false
+                                          },
+                                          "action_id": "get_text",
+                                          "action_type": "get_text",
+                                          "output_vars": [
+                                            "editor_after"
+                                          ],
+                                          "on_error": "continue"
+                                        }
+                                      ],
+                                      "FalseBranch": []
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else",
+                                    "on_error": "continue"
                                   }
                                 ],
                                 "FalseBranch": []
                               },
                               "action_id": "if_else",
                               "action_type": "if_else",
-                              "on_error": "continue"
-                            }
-                          ],
-                          "FalseBranch": []
-                        },
-                        "action_id": "if_else",
-                        "action_type": "if_else",
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "timeout": 3000
-                        },
-                        "action_id": "wait",
-                        "action_type": "wait"
-                      },
-                      {
-                        "params": {
-                          "locator": {
-                            "value": "bili-comment-thread-renderer"
-                          },
-                          "state": "visible",
-                          "timeout": 8000
-                        },
-                        "action_id": "wait",
-                        "action_type": "wait",
-                        "output_vars": [
-                          "comment_ready"
-                        ],
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "locator": {
-                            "value": "a[href*=\"space.bilibili.com\"]:not(#user-avatar)"
-                          },
-                          "item_locator": {
-                            "value": "bili-comment-thread-renderer"
-                          },
-                          "timeout": 5000,
-                          "fail_on_empty": false
-                        },
-                        "action_id": "get_text",
-                        "action_type": "get_text",
-                        "output_vars": [
-                          "latest_comment_users_text",
-                          "latest_comment_users"
-                        ],
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "message": "【第三方评论抽奖】第 1 次校验评论可见性：dynId={{oth_item.dynId}} 我的昵称={{self_nickname}} 评论区作者={{latest_comment_users_text}}",
-                          "log": {
-                            "enabled": true,
-                            "record_params": false,
-                            "record_result": true,
-                            "record_variables": false,
-                            "only_on_error": false,
-                            "max_payload_length": 4000
-                          }
-                        },
-                        "action_id": "print",
-                        "action_type": "print"
-                      },
-                      {
-                        "params": {
-                          "expression": "self_nickname != '' and self_nickname in latest_comment_users_text",
-                          "TrueBranch": [],
-                          "FalseBranch": [
-                            {
-                              "retry": 1,
-                              "params": {
-                                "url": "{{oth_item.dynamicUrl}}",
-                                "timeout": 30000,
-                                "wait_until": "domcontentloaded"
-                              },
-                              "action_id": "navigate",
-                              "action_type": "navigate"
-                            },
-                            {
-                              "params": {
-                                "locator": {
-                                  "value": ".side-toolbar__action.forward"
-                                },
-                                "state": "visible",
-                                "timeout": 15000
-                              },
-                              "action_id": "wait",
-                              "action_type": "wait",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "locator": {
-                                  "value": "bili-comments bili-comment-thread-renderer"
-                                },
-                                "state": "visible",
-                                "timeout": 15000
-                              },
-                              "action_id": "wait",
-                              "action_type": "wait",
                               "on_error": "continue"
                             },
                             {
@@ -2960,6 +2875,21 @@
                               },
                               "action_id": "wait",
                               "action_type": "wait"
+                            },
+                            {
+                              "params": {
+                                "locator": {
+                                  "value": "bili-comment-thread-renderer"
+                                },
+                                "state": "visible",
+                                "timeout": 8000
+                              },
+                              "action_id": "wait",
+                              "action_type": "wait",
+                              "output_vars": [
+                                "comment_ready"
+                              ],
+                              "on_error": "continue"
                             },
                             {
                               "params": {
@@ -2982,7 +2912,7 @@
                             },
                             {
                               "params": {
-                                "message": "【第三方评论抽奖】第 2 次校验评论可见性（已刷新页面）：dynId={{oth_item.dynId}} 我的昵称={{self_nickname}} 评论区作者={{latest_comment_users_text}}",
+                                "message": "【第三方评论抽奖】第 1 次校验评论可见性：dynId={{oth_item.dynId}} 我的昵称={{self_nickname}} 评论区作者={{latest_comment_users_text}}",
                                 "log": {
                                   "enabled": true,
                                   "record_params": false,
@@ -2997,7 +2927,7 @@
                             },
                             {
                               "params": {
-                                "expression": "self_nickname != '' and self_nickname in latest_comment_users_text",
+                                "expression": "self_nickname != '' and (self_nickname in latest_comment_users_text or '\"code\":12051' in reply_body)",
                                 "TrueBranch": [],
                                 "FalseBranch": [
                                   {
@@ -3036,7 +2966,7 @@
                                   },
                                   {
                                     "params": {
-                                      "timeout": 5000
+                                      "timeout": 3000
                                     },
                                     "action_id": "wait",
                                     "action_type": "wait"
@@ -3062,7 +2992,7 @@
                                   },
                                   {
                                     "params": {
-                                      "message": "【第三方评论抽奖】第 3 次校验评论可见性（已刷新页面）：dynId={{oth_item.dynId}} 我的昵称={{self_nickname}} 评论区作者={{latest_comment_users_text}}",
+                                      "message": "【第三方评论抽奖】第 2 次校验评论可见性（已刷新页面）：dynId={{oth_item.dynId}} 我的昵称={{self_nickname}} 评论区作者={{latest_comment_users_text}}",
                                       "log": {
                                         "enabled": true,
                                         "record_params": false,
@@ -3074,6 +3004,384 @@
                                     },
                                     "action_id": "print",
                                     "action_type": "print"
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "self_nickname != '' and self_nickname in latest_comment_users_text",
+                                      "TrueBranch": [],
+                                      "FalseBranch": [
+                                        {
+                                          "retry": 1,
+                                          "params": {
+                                            "url": "{{oth_item.dynamicUrl}}",
+                                            "timeout": 30000,
+                                            "wait_until": "domcontentloaded"
+                                          },
+                                          "action_id": "navigate",
+                                          "action_type": "navigate"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".side-toolbar__action.forward"
+                                            },
+                                            "state": "visible",
+                                            "timeout": 15000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": "bili-comments bili-comment-thread-renderer"
+                                            },
+                                            "state": "visible",
+                                            "timeout": 15000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "timeout": 5000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": "a[href*=\"space.bilibili.com\"]:not(#user-avatar)"
+                                            },
+                                            "item_locator": {
+                                              "value": "bili-comment-thread-renderer"
+                                            },
+                                            "timeout": 5000,
+                                            "fail_on_empty": false
+                                          },
+                                          "action_id": "get_text",
+                                          "action_type": "get_text",
+                                          "output_vars": [
+                                            "latest_comment_users_text",
+                                            "latest_comment_users"
+                                          ],
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "message": "【第三方评论抽奖】第 3 次校验评论可见性（已刷新页面）：dynId={{oth_item.dynId}} 我的昵称={{self_nickname}} 评论区作者={{latest_comment_users_text}}",
+                                            "log": {
+                                              "enabled": true,
+                                              "record_params": false,
+                                              "record_result": true,
+                                              "record_variables": false,
+                                              "only_on_error": false,
+                                              "max_payload_length": 4000
+                                            }
+                                          },
+                                          "action_id": "print",
+                                          "action_type": "print"
+                                        }
+                                      ]
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else",
+                                    "on_error": "continue"
+                                  }
+                                ]
+                              },
+                              "action_id": "if_else",
+                              "action_type": "if_else",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "expression": "self_nickname != '' and (self_nickname in latest_comment_users_text or '\"code\":12051' in reply_body)",
+                                "TrueBranch": [
+                                  {
+                                    "params": {
+                                      "state": "visible",
+                                      "timeout": 10000,
+                                      "locator": {
+                                        "value": ".side-toolbar__action.forward"
+                                      }
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait"
+                                  },
+                                  {
+                                    "retry": 1,
+                                    "params": {
+                                      "timeout": 5000,
+                                      "locator": {
+                                        "value": ".side-toolbar__action.forward"
+                                      }
+                                    },
+                                    "action_id": "click",
+                                    "action_type": "click"
+                                  },
+                                  {
+                                    "params": {
+                                      "url_pattern": "**/x/dynamic/feed/create/dyn**",
+                                      "pattern_type": "glob",
+                                      "method": "POST",
+                                      "include_body": true,
+                                      "trigger_locator": {
+                                        "value": ".bili-dyn-share-publishing__action"
+                                      },
+                                      "trigger_timeout": 8000,
+                                      "timeout": 8000,
+                                      "trigger_retries": 1,
+                                      "trigger_retry_interval": 2000
+                                    },
+                                    "action_id": "wait_for_response",
+                                    "action_type": "wait_for_response",
+                                    "on_error": "continue",
+                                    "input_vars": {
+                                      "fwd_ok": false,
+                                      "action_forward": "已转发"
+                                    },
+                                    "output_vars": [
+                                      "fwd_status",
+                                      "fwd_ok",
+                                      "fwd_url",
+                                      "fwd_body"
+                                    ]
+                                  },
+                                  {
+                                    "params": {
+                                      "state": "visible",
+                                      "timeout": 30000,
+                                      "locator": {
+                                        "value": ".bili-dyn-share-succ-tip__btn"
+                                      }
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait",
+                                    "output_vars": [
+                                      "share_ok"
+                                    ]
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "share_ok == true or fwd_ok == true",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "timeout": 5000,
+                                            "locator": {
+                                              "value": ".bili-dyn-share-succ-tip__btn"
+                                            }
+                                          },
+                                          "action_id": "click",
+                                          "action_type": "click",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "state": "hidden",
+                                            "timeout": 8000,
+                                            "locator": {
+                                              "value": ".bili-dyn-share__wrap"
+                                            }
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "output_vars": [
+                                            "share_closed"
+                                          ]
+                                        }
+                                      ],
+                                      "FalseBranch": [
+                                        {
+                                          "params": {
+                                            "state": "hidden",
+                                            "timeout": 8000,
+                                            "locator": {
+                                              "value": ".bili-dyn-share__wrap"
+                                            }
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "output_vars": [
+                                            "share_closed"
+                                          ]
+                                        }
+                                      ]
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else"
+                                  },
+                                  {
+                                    "params": {
+                                      "locator": {
+                                        "value": ".side-toolbar__action.like:not(.is-active)"
+                                      },
+                                      "kind": "visible",
+                                      "missing": "ignore",
+                                      "timeout": 0
+                                    },
+                                    "action_id": "element_state",
+                                    "action_type": "element_state",
+                                    "output_vars": [
+                                      "need_like"
+                                    ]
+                                  },
+                                  {
+                                    "params": {
+                                      "condition": {
+                                        "logic": "AND",
+                                        "condition": {
+                                          "field": "need_like",
+                                          "condition_value": true,
+                                          "condition_value_type": "BOOLEAN"
+                                        }
+                                      },
+                                      "TrueBranch": [
+                                        {
+                                          "retry": 1,
+                                          "params": {
+                                            "timeout": 5000,
+                                            "locator": {
+                                              "value": ".side-toolbar__action.like"
+                                            }
+                                          },
+                                          "action_id": "click",
+                                          "action_type": "click",
+                                          "input_vars": {
+                                            "action_like": "已点赞"
+                                          }
+                                        }
+                                      ]
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else"
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "share_closed == true",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "success": true,
+                                            "resource_id": "{{oth_item.dynId}}",
+                                            "resource_type": "bili_lottery_others"
+                                          },
+                                          "action_id": "mark_resource_result",
+                                          "action_type": "mark_resource_result",
+                                          "input_vars": {
+                                            "record_note": "success：评论已生效，已转发且转发弹窗已关闭"
+                                          }
+                                        }
+                                      ],
+                                      "FalseBranch": [
+                                        {
+                                          "params": {
+                                            "success": false,
+                                            "resource_id": "{{oth_item.dynId}}",
+                                            "resource_type": "bili_lottery_others",
+                                            "status": "failed",
+                                            "fail_reason": "未检测到分享成功提示，转发可能未生效"
+                                          },
+                                          "action_id": "mark_resource_result",
+                                          "action_type": "mark_resource_result",
+                                          "input_vars": {
+                                            "skip_reason": "转发未确认",
+                                            "record_note": "failed：转发后 30s 内未出现「分享成功」提示，转发可能未生效"
+                                          }
+                                        }
+                                      ]
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else"
+                                  }
+                                ],
+                                "FalseBranch": [
+                                  {
+                                    "params": {
+                                      "locator": {
+                                        "value": ".bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
+                                      },
+                                      "state": "visible",
+                                      "timeout": 2000
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait",
+                                    "output_vars": [
+                                      "captcha_shown"
+                                    ],
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "message": "【第三方评论抽奖】评论未生效：评论区作者={{latest_comment_users_text}}、我的昵称={{self_nickname}}、出现验证码={{captcha_shown}}、评论接口 ok={{reply_ok}}/status={{reply_status}} → 无验证码记skipped终态防重复评论，有验证码下一轮重试",
+                                      "log": {
+                                        "enabled": true,
+                                        "record_params": false,
+                                        "record_result": true,
+                                        "record_variables": false,
+                                        "only_on_error": false,
+                                        "max_payload_length": 4000
+                                      }
+                                    },
+                                    "action_id": "print",
+                                    "action_type": "print",
+                                    "input_vars": {
+                                      "skip_reason": "评论未生效(见验证码标记)"
+                                    }
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "captcha_shown == false and comment_text != ''",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "expression": "editor_after != '' and '\"code\":0' not in reply_body",
+                                            "TrueBranch": [
+                                              {
+                                                "params": {
+                                                  "success": false,
+                                                  "resource_id": "{{oth_item.dynId}}",
+                                                  "resource_type": "bili_lottery_others",
+                                                  "status": "failed",
+                                                  "fail_reason": "评论未提交成功(本轮重试 2 次仍未发出评论请求)，下一轮重试"
+                                                },
+                                                "action_id": "mark_resource_result",
+                                                "action_type": "mark_resource_result",
+                                                "input_vars": {
+                                                  "skip_reason": "评论未提交成功",
+                                                  "record_note": "failed：发布后输入框仍保留评论文本，本轮已重新键入/刷新页面重试 2 次仍未发出评论请求，下一轮重试"
+                                                }
+                                              }
+                                            ],
+                                            "FalseBranch": [
+                                              {
+                                                "params": {
+                                                  "success": true,
+                                                  "resource_id": "{{oth_item.dynId}}",
+                                                  "resource_type": "bili_lottery_others",
+                                                  "status": "success"
+                                                },
+                                                "action_id": "mark_resource_result",
+                                                "action_type": "mark_resource_result",
+                                                "input_vars": {
+                                                  "record_note": "success：发布后输入框已清空=已提交，评论区列表未展示本人（校验假阴性）"
+                                                }
+                                              }
+                                            ]
+                                          },
+                                          "action_id": "if_else",
+                                          "action_type": "if_else"
+                                        }
+                                      ],
+                                      "FalseBranch": []
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else",
+                                    "on_error": "continue"
                                   }
                                 ]
                               },
@@ -3081,233 +3389,11 @@
                               "action_type": "if_else",
                               "on_error": "continue"
                             }
-                          ]
-                        },
-                        "action_id": "if_else",
-                        "action_type": "if_else",
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "expression": "self_nickname != '' and self_nickname in latest_comment_users_text",
-                          "TrueBranch": [
-                            {
-                              "params": {
-                                "state": "visible",
-                                "timeout": 10000,
-                                "locator": {
-                                  "value": ".side-toolbar__action.forward"
-                                }
-                              },
-                              "action_id": "wait",
-                              "action_type": "wait"
-                            },
-                            {
-                              "retry": 1,
-                              "params": {
-                                "timeout": 5000,
-                                "locator": {
-                                  "value": ".side-toolbar__action.forward"
-                                }
-                              },
-                              "action_id": "click",
-                              "action_type": "click"
-                            },
-                            {
-                              "params": {
-                                "url_pattern": "**/x/dynamic/feed/create/dyn**",
-                                "pattern_type": "glob",
-                                "method": "POST",
-                                "include_body": true,
-                                "trigger_locator": {
-                                  "value": ".bili-dyn-share-publishing__action"
-                                },
-                                "trigger_timeout": 8000,
-                                "timeout": 8000,
-                                "trigger_retries": 1,
-                                "trigger_retry_interval": 2000
-                              },
-                              "action_id": "wait_for_response",
-                              "action_type": "wait_for_response",
-                              "on_error": "continue",
-                              "input_vars": {
-                                "fwd_ok": false,
-                                "action_forward": "已转发"
-                              },
-                              "output_vars": [
-                                "fwd_status",
-                                "fwd_ok",
-                                "fwd_url",
-                                "fwd_body"
-                              ]
-                            },
-                            {
-                              "params": {
-                                "state": "visible",
-                                "timeout": 30000,
-                                "locator": {
-                                  "value": ".bili-dyn-share-succ-tip__btn"
-                                }
-                              },
-                              "action_id": "wait",
-                              "action_type": "wait",
-                              "output_vars": [
-                                "share_ok"
-                              ]
-                            },
-                            {
-                              "params": {
-                                "expression": "share_ok == true or fwd_ok == true",
-                                "TrueBranch": [
-                                  {
-                                    "params": {
-                                      "timeout": 5000,
-                                      "locator": {
-                                        "value": ".bili-dyn-share-succ-tip__btn"
-                                      }
-                                    },
-                                    "action_id": "click",
-                                    "action_type": "click",
-                                    "on_error": "continue"
-                                  },
-                                  {
-                                    "params": {
-                                      "state": "hidden",
-                                      "timeout": 8000,
-                                      "locator": {
-                                        "value": ".bili-dyn-share__wrap"
-                                      }
-                                    },
-                                    "action_id": "wait",
-                                    "action_type": "wait",
-                                    "output_vars": [
-                                      "share_closed"
-                                    ]
-                                  }
-                                ],
-                                "FalseBranch": [
-                                  {
-                                    "params": {
-                                      "state": "hidden",
-                                      "timeout": 8000,
-                                      "locator": {
-                                        "value": ".bili-dyn-share__wrap"
-                                      }
-                                    },
-                                    "action_id": "wait",
-                                    "action_type": "wait",
-                                    "output_vars": [
-                                      "share_closed"
-                                    ]
-                                  }
-                                ]
-                              },
-                              "action_id": "if_else",
-                              "action_type": "if_else"
-                            },
-                            {
-                              "params": {
-                                "locator": {
-                                  "value": ".side-toolbar__action.like:not(.is-active)"
-                                },
-                                "kind": "visible",
-                                "missing": "ignore",
-                                "timeout": 0
-                              },
-                              "action_id": "element_state",
-                              "action_type": "element_state",
-                              "output_vars": [
-                                "need_like"
-                              ]
-                            },
-                            {
-                              "params": {
-                                "condition": {
-                                  "logic": "AND",
-                                  "condition": {
-                                    "field": "need_like",
-                                    "condition_value": true,
-                                    "condition_value_type": "BOOLEAN"
-                                  }
-                                },
-                                "TrueBranch": [
-                                  {
-                                    "retry": 1,
-                                    "params": {
-                                      "timeout": 5000,
-                                      "locator": {
-                                        "value": ".side-toolbar__action.like"
-                                      }
-                                    },
-                                    "action_id": "click",
-                                    "action_type": "click",
-                                    "input_vars": {
-                                      "action_like": "已点赞"
-                                    }
-                                  }
-                                ]
-                              },
-                              "action_id": "if_else",
-                              "action_type": "if_else"
-                            },
-                            {
-                              "params": {
-                                "expression": "share_closed == true",
-                                "TrueBranch": [
-                                  {
-                                    "params": {
-                                      "success": true,
-                                      "resource_id": "{{oth_item.dynId}}",
-                                      "resource_type": "bili_lottery_others"
-                                    },
-                                    "action_id": "mark_resource_result",
-                                    "action_type": "mark_resource_result",
-                                    "input_vars": {
-                                      "record_note": "success：评论已生效，已转发且转发弹窗已关闭"
-                                    }
-                                  }
-                                ],
-                                "FalseBranch": [
-                                  {
-                                    "params": {
-                                      "success": false,
-                                      "resource_id": "{{oth_item.dynId}}",
-                                      "resource_type": "bili_lottery_others",
-                                      "status": "failed",
-                                      "fail_reason": "未检测到分享成功提示，转发可能未生效"
-                                    },
-                                    "action_id": "mark_resource_result",
-                                    "action_type": "mark_resource_result",
-                                    "input_vars": {
-                                      "skip_reason": "转发未确认",
-                                      "record_note": "failed：转发后 30s 内未出现「分享成功」提示，转发可能未生效"
-                                    }
-                                  }
-                                ]
-                              },
-                              "action_id": "if_else",
-                              "action_type": "if_else"
-                            }
                           ],
                           "FalseBranch": [
                             {
                               "params": {
-                                "locator": {
-                                  "value": ".bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
-                                },
-                                "state": "visible",
-                                "timeout": 2000
-                              },
-                              "action_id": "wait",
-                              "action_type": "wait",
-                              "output_vars": [
-                                "captcha_shown"
-                              ],
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "message": "【第三方评论抽奖】评论未生效：评论区作者={{latest_comment_users_text}}、我的昵称={{self_nickname}}、出现验证码={{captcha_shown}}、评论接口 ok={{reply_ok}}/status={{reply_status}} → 无验证码记skipped终态防重复评论，有验证码下一轮重试",
+                                "message": "【第三方评论抽奖】评论输入框内容与预期不一致，重填：dynId={{oth_item.dynId}} 期望={{comment_text}} 实际={{editor_text}}",
                                 "log": {
                                   "enabled": true,
                                   "record_params": false,
@@ -3318,56 +3404,118 @@
                                 }
                               },
                               "action_id": "print",
-                              "action_type": "print",
-                              "input_vars": {
-                                "skip_reason": "评论未生效(见验证码标记)"
-                              }
+                              "action_type": "print"
                             },
                             {
                               "params": {
-                                "expression": "captcha_shown == false and comment_text != ''",
-                                "TrueBranch": [
+                                "locator": {
+                                  "value": ".brt-editor:visible"
+                                },
+                                "timeout": 5000
+                              },
+                              "action_id": "click",
+                              "action_type": "click",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "key": "Control+A",
+                                "timeout": 5000
+                              },
+                              "action_id": "press",
+                              "action_type": "press",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "key": "Delete",
+                                "timeout": 5000
+                              },
+                              "action_id": "press",
+                              "action_type": "press",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "timeout": 500
+                              },
+                              "action_id": "wait",
+                              "action_type": "wait"
+                            },
+                            {
+                              "retry": 1,
+                              "params": {
+                                "value": "{{comment_text}}",
+                                "timeout": 5000,
+                                "locator": {
+                                  "value": ".brt-editor:visible"
+                                },
+                                "trim": true
+                              },
+                              "action_id": "input",
+                              "action_type": "input",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "timeout": 800
+                              },
+                              "action_id": "wait",
+                              "action_type": "wait"
+                            },
+                            {
+                              "params": {
+                                "locator": {
+                                  "value": ".brt-editor:visible"
+                                },
+                                "timeout": 5000,
+                                "fail_on_empty": false
+                              },
+                              "action_id": "get_text",
+                              "action_type": "get_text",
+                              "output_vars": [
+                                "editor_text",
+                                "editor_text_list"
+                              ],
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "expression": "editor_text == comment_text",
+                                "TrueBranch": [],
+                                "FalseBranch": [
                                   {
                                     "params": {
-                                      "expression": "editor_after != '' and '\"code\":0' not in reply_body",
-                                      "TrueBranch": [
-                                        {
-                                          "params": {
-                                            "success": false,
-                                            "resource_id": "{{oth_item.dynId}}",
-                                            "resource_type": "bili_lottery_others",
-                                            "status": "failed",
-                                            "fail_reason": "评论未提交成功(本轮重试 2 次仍未发出评论请求)，下一轮重试"
-                                          },
-                                          "action_id": "mark_resource_result",
-                                          "action_type": "mark_resource_result",
-                                          "input_vars": {
-                                            "skip_reason": "评论未提交成功",
-                                            "record_note": "failed：发布后输入框仍保留评论文本，本轮已重新键入/刷新页面重试 2 次仍未发出评论请求，下一轮重试"
-                                          }
-                                        }
-                                      ],
-                                      "FalseBranch": [
-                                        {
-                                          "params": {
-                                            "success": true,
-                                            "resource_id": "{{oth_item.dynId}}",
-                                            "resource_type": "bili_lottery_others",
-                                            "status": "success"
-                                          },
-                                          "action_id": "mark_resource_result",
-                                          "action_type": "mark_resource_result",
-                                          "input_vars": {
-                                            "record_note": "success：发布后输入框已清空=已提交，评论区列表未展示本人（校验假阴性）"
-                                          }
-                                        }
-                                      ]
+                                      "message": "【第三方评论抽奖】重填后评论输入框仍与预期不一致，本轮不发布并记 failed：dynId={{oth_item.dynId}} 期望={{comment_text}} 实际={{editor_text}}",
+                                      "log": {
+                                        "enabled": true,
+                                        "record_params": false,
+                                        "record_result": true,
+                                        "record_variables": false,
+                                        "only_on_error": false,
+                                        "max_payload_length": 4000
+                                      }
                                     },
-                                    "action_id": "if_else",
-                                    "action_type": "if_else"
+                                    "action_id": "print",
+                                    "action_type": "print",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "success": false,
+                                      "resource_id": "{{oth_item.dynId}}",
+                                      "resource_type": "bili_lottery_others",
+                                      "status": "failed",
+                                      "fail_reason": "评论输入框内容与预期不一致，本轮不发布，下一轮重试"
+                                    },
+                                    "action_id": "mark_resource_result",
+                                    "action_type": "mark_resource_result",
+                                    "input_vars": {
+                                      "skip_reason": "评论输入框内容与预期不一致，本轮不发布",
+                                      "record_note": "failed：评论输入框内容与预期不一致，本轮不发布，下一轮重试"
+                                    }
                                   }
-                                ],
-                                "FalseBranch": []
+                                ]
                               },
                               "action_id": "if_else",
                               "action_type": "if_else",

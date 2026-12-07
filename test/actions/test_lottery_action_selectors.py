@@ -65,6 +65,17 @@ def _flatten_steps(branch):
     return out
 
 
+def _iter_branch_lists(nodes):
+    """遍历步骤树里的所有分支列表（含传入的顶层列表本身）。"""
+    yield nodes
+    for step in nodes or []:
+        params = step.get("params") or {}
+        for key in ("TrueBranch", "FalseBranch"):
+            child = params.get(key)
+            if isinstance(child, list):
+                yield from _iter_branch_lists(child)
+
+
 def _others_exec_branch(action_data: dict) -> list:
     """第三方评论抽奖循环的「单条评论执行流程」。
 
@@ -302,10 +313,16 @@ class TestSelectorsStatic:
         false_ids = [s.get("action_id") for s in gate_params.get("FalseBranch") or []]
 
         # 评论作者选择器必须来自实测（bili-comments 的 open shadow DOM）
-        gate_index = exec_branch.index(gate)
+        # 注意：结论闸门现在嵌套在「输入框严格校验」闸门的 True 分支里，
+        # 取与结论闸门**同级**的前序步骤（即第 1 次可见性校验的等待/读取），
+        # 不能用 exec_branch.index（它会因嵌套而找不到闸门）。
+        gate_siblings = next(
+            nodes for nodes in _iter_branch_lists(exec_branch) if gate in nodes
+        )
+        gate_index = gate_siblings.index(gate)
         pre_gate = [
             s
-            for s in exec_branch[:gate_index]
+            for s in gate_siblings[:gate_index]
             if s.get("action_id") in ("wait", "get_text")
         ][-2:]
         assert [_locator_value(s) for s in pre_gate] == [
@@ -487,7 +504,16 @@ class TestSelectorsStatic:
         assert (log_step.get("params") or {}).get("log", {}).get("enabled") is True
 
     def test_editor_content_checked_before_publish(self, action_data):
-        """发送前要核对评论输入框内容与待发内容一致，不一致则重填并记录"""
+        """发布前输入框内容必须严格等于本轮文案，否则不发布并记 failed
+
+        2026-12-07：换动态后 B 站评论框会回填上一条未发出的草稿，靠 fill 覆盖后
+        内容可能仍是「旧草稿 + 新文案」；历史上「重填后仍不一致」只打日志就继续
+        发布，一旦发布按钮可用就会把旧草稿发到新动态。现在：
+          1) 输入前先 Ctrl+A / Delete 清空，并 get_text 校验为空；
+          2) 校验改为严格相等（editor_text == comment_text）；
+          3) 重填后仍不一致 → 记 failed；发布步骤整体挂在严格闸门 True 分支内，
+             不一致时不会点击发布。
+        """
         exec_branch = _others_exec_branch(action_data)
 
         input_index = [
@@ -496,11 +522,31 @@ class TestSelectorsStatic:
             if s.get("action_id") == "input"
             and _locator_value(s) == ".brt-editor:visible"
         ][0]
+
+        # 输入前清空：click 聚焦 → Ctrl+A → Delete → get_text 校验为空
+        clear_block = exec_branch[:input_index]
+        clear_ids = [s.get("action_id") for s in clear_block[-6:]]
+        assert clear_ids == ["click", "press", "press", "wait", "get_text", "if_else"], (
+            f"输入前必须清空旧草稿并校验为空，实际 {clear_ids}"
+        )
+        clear_keys = [
+            (s.get("params") or {}).get("key")
+            for s in clear_block[-5:]
+            if s.get("action_id") == "press"
+        ]
+        assert clear_keys == ["Control+A", "Delete"], "清空旧草稿必须 Ctrl+A 全选后 Delete"
+        clear_reader = clear_block[-2]
+        assert _locator_value(clear_reader) == ".brt-editor:visible"
+        assert "editor_clear_text" in (clear_reader.get("output_vars") or [])
+        assert (clear_block[-1].get("params") or {}).get("expression") == (
+            "editor_clear_text != ''"
+        ), "清空后必须校验输入框为空"
+
         check = exec_branch[input_index + 3]
         assert check.get("action_id") == "if_else"
         assert (check.get("params") or {}).get("expression") == (
-            "editor_text != '' and (comment_text in editor_text or editor_text in comment_text)"
-        )
+            "editor_text == comment_text"
+        ), "发布前必须严格比对输入框内容与本轮文案（不允许包含关系）"
         # 输入框内容取自编辑器文本
         reader = exec_branch[input_index + 2]
         assert reader.get("action_id") == "get_text"
@@ -512,22 +558,31 @@ class TestSelectorsStatic:
         refill_ids = [s.get("action_id") for s in check["params"].get("FalseBranch") or []]
         assert "input" in refill_ids, "内容不一致必须重填"
         assert "print" in refill_ids, "内容不一致必须记录日志"
-        # 重填后要再核对一次，仍不一致也要留痕
+        # 重填后要再核对一次；仍不一致必须记 failed，且不得发布
         recheck = [
             s for s in check["params"].get("FalseBranch") or [] if s.get("action_id") == "if_else"
         ][0]
         assert (recheck.get("params") or {}).get("expression") == (
-            "editor_text != '' and (comment_text in editor_text or editor_text in comment_text)"
+            "editor_text == comment_text"
         )
-        assert "print" in [s.get("action_id") for s in recheck["params"].get("FalseBranch") or []]
+        recheck_false = recheck["params"].get("FalseBranch") or []
+        assert "print" in [s.get("action_id") for s in recheck_false]
+        fails = [
+            s
+            for s in recheck_false
+            if s.get("action_id") == "mark_resource_result"
+            and (s.get("params") or {}).get("status") == "failed"
+        ]
+        assert fails, "重填后仍不一致必须记 failed（下一轮重试）"
+        assert "本轮不发布" in str(fails[0]["params"].get("fail_reason") or "")
 
-        # 发布按钮必须在核对之后才点（点击已并入 wait_for_response 的触发定位器，
-        # 用于消除「监听注册晚于响应」的竞态，因此两种承载方式都算「点发布」）。
+        # 发布步骤（wait_for_response 的触发定位器承载点击）必须整体挂在
+        # 严格校验闸门的 True 分支内：不一致时不会点击发布。
         # 选择器带 `:has(.brt-editor:not(:empty))`：评论框在 shadow DOM 内，
         # 只有编辑器已有内容时才允许点「发布」，避免点到空内容按钮（点击无效）。
-        pub_index = [
-            i
-            for i, s in enumerate(exec_branch)
+        publish_steps = [
+            s
+            for s in _flatten_steps(exec_branch)
             if (
                 s.get("action_id") == "click"
                 and _locator_value(s) == COMMENT_PUB_SELECTOR
@@ -536,8 +591,11 @@ class TestSelectorsStatic:
                 s.get("action_id") == "wait_for_response"
                 and _locator_value(s, "trigger_locator") == COMMENT_PUB_SELECTOR
             )
-        ][0]
-        assert pub_index > input_index + 3
+        ]
+        assert publish_steps, "缺少点击发布 / 等待评论接口响应"
+        gated = _flatten_steps(check["params"].get("TrueBranch") or [])
+        for step in publish_steps:
+            assert step in gated, "发布步骤必须挂在「输入框内容严格等于文案」的 True 分支内"
 
     def test_comment_publish_retried_in_same_run(self, action_data):
         """发布后没拿到响应/输入框仍有内容 → 必须在本轮内重试提交
@@ -550,9 +608,12 @@ class TestSelectorsStatic:
         不允许「本轮直接记 failed，等下一轮」。
         """
         exec_branch = _others_exec_branch(action_data)
+        # 发布步骤现在嵌套在「输入框内容严格等于文案」闸门的 True 分支内，
+        # 因此按前序展开查找重试闸门。
+        flat_branch = _flatten_steps(exec_branch)
         retries = [
             s
-            for s in exec_branch
+            for s in flat_branch
             if s.get("action_id") == "if_else"
             and (s.get("params") or {}).get("expression")
             == "reply_ok == false and editor_after != ''"
@@ -642,6 +703,42 @@ class TestSelectorsStatic:
         input_vars = publish.get("input_vars") or {}
         assert "reply_body" in input_vars, "发布步骤必须预置 reply_body 兜底"
         assert "editor_after" in input_vars, "发布步骤必须预置 editor_after 兜底"
+
+    def test_comment_duplicate_code_12051_treated_as_commented(self, action_data):
+        """接口返回 12051（重复评论）必须视为已评论，否则会无限重试
+
+        2026-12-07 run：dynId=1278543109019402278 的发布请求返回
+        `{"code":12051,"message":"重复评论，请勿刷屏"}`（HTTP 200，说明这条动态上
+        评论其实已经存在，只是前一次点击没等到响应），但评论区列表没展示本人
+        （`latest_comment_users_text` 未命中），终态判据
+        `editor_after != '' and '"code":0' not in reply_body` 仍判成失败 →
+        下一轮重发 → 永远撞 12051，永远记不成成功。
+
+        因此可见性闸门必须把 12051 当成「已评论」，直接走转发/点赞 + 记 success。
+        """
+        exec_branch = _others_exec_branch(action_data)
+        gates = [
+            s
+            for s in _flatten_steps(exec_branch)
+            if s.get("action_id") == "if_else"
+            and "12051" in ((s.get("params") or {}).get("expression") or "")
+        ]
+        assert gates, "终态判定必须把 12051（重复评论）当成已评论"
+
+        for gate in gates:
+            expression = gate["params"]["expression"]
+            # 昵称没取到时不能只凭 12051 记成功（否则整批未校验就记成功）
+            assert "self_nickname != ''" in expression, expression
+
+        # 命中 12051 的闸门要能走到转发/点赞并记 success（否则等于只跳过了失败分支）
+        gate = max(gates, key=lambda s: len((s.get("params") or {}).get("TrueBranch") or []))
+        success_marks = [
+            s
+            for s in _flatten_steps((gate.get("params") or {}).get("TrueBranch"))
+            if s.get("action_id") == "mark_resource_result"
+            and (s.get("params") or {}).get("success") is True
+        ]
+        assert success_marks, "命中 12051 的分支必须能记 success，否则仍是假失败"
 
     def test_participation_action_order(self, action_data):
         """参与动作执行顺序：关注 → 评论 → 转发 → 点赞
