@@ -68,6 +68,8 @@ def _iter_strings(node):
 def _build_scope(items_count: int = 4) -> Scope:
     """构造一个能跑通整棵步骤树的变量池（模板全部可解析）"""
     variables: dict = {
+        # 执行引擎注入的运行标识（通知动作按 run 粒度去重）
+        "run_id": "test-run",
         "self_nickname": "后藤波奇",
         "up_name": "参半口腔",
         "dyn_content": "正式加入纯过日子人阵营",

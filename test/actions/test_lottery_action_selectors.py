@@ -51,6 +51,14 @@ SPACE_NICKNAME_SELECTOR = ".upinfo-detail__top .nickname"
 #: 保证只在编辑器已有内容时才命中（否则会点到空内容按钮，点了也不发请求）
 COMMENT_PUB_SELECTOR = "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
 
+#: B 站评论验证码（RiskControlCaptcha → BiliWordVerify）真实 DOM；
+#: 发布按钮自带的 data-v-risk="fingerprint" 不是验证码，禁止再进选择器
+CAPTCHA_SELECTOR = (
+    "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, "
+    ".bili-wordverify-bg, .geetest_holder, .geetest_panel, "
+    'iframe[src*="geetest"], iframe[src*="captcha"]'
+)
+
 
 def _flatten_steps(branch):
     """展开步骤（含嵌套 TrueBranch / FalseBranch 与步骤级 on_error_branch）。"""
@@ -170,6 +178,79 @@ class TestSelectorsStatic:
                 f"动作 JSON 中仍存在失效选择器 {stale}："
                 "当前 B 站前端已无该节点，运行必然取不到元素"
             )
+
+    def test_captcha_detection_uses_real_bili_wordverify(self, action_data):
+        """验证码只匹配真实 BiliWordVerify；不得再用裸 [data-v-risk]
+
+        发布按钮自带 ``data-v-risk="fingerprint"``，把它当验证码会在无验证码页面
+        误报 captcha_required（run 96fea93053ca4398af7dacb519d54f79）。
+        检测到验证码后必须：通知 → 6×300000ms 等待 30 分钟 → 重新检查；
+        同一 run 用 captcha_wait_done 去重，验证码仍在时用 captcha_abort 停止循环。
+        """
+        raw = json.dumps(action_data, ensure_ascii=False)
+        assert "[data-v-risk]" not in raw, "禁止再用裸 [data-v-risk] 检测验证码"
+        captcha_selectors = [
+            (step.get("params") or {})[key].get("value")
+            for _, step in _iter_steps(action_data["steps"])
+            for key in ("locator", "trigger_locator", "captcha_locator")
+            if isinstance((step.get("params") or {}).get(key), dict)
+        ]
+        assert captcha_selectors.count(CAPTCHA_SELECTOR) == 4, (
+            "验证码选择器应更新 4 处（3 个发布 + 1 个探测）"
+        )
+
+        waits = [
+            step
+            for _, step in _iter_steps(action_data["steps"])
+            if step.get("action_id") == "wait"
+            and (step.get("params") or {}).get("timeout") == 300000
+        ]
+        assert len(waits) == 1, "30 分钟等待必须由 6×300000ms 的 wait 组成"
+
+        loops = [
+            step
+            for _, step in _iter_steps(action_data["steps"])
+            if step.get("action_id") == "loop"
+            and (step.get("params") or {}).get("count") == 6
+            and (step.get("params") or {}).get("loop_source") == "fixed_count"
+        ]
+        assert len(loops) == 1, "缺少 count=6 的验证码等待循环"
+
+        captcha_notifies = [
+            step
+            for _, step in _iter_steps(action_data["steps"])
+            if step.get("action_id") == "notify"
+            and "captcha" in str((step.get("params") or {}).get("dedupe_key") or "")
+        ]
+        assert len(captcha_notifies) == 1, "缺少验证码通知"
+        notify_params = captcha_notifies[0]["params"]
+        assert notify_params.get("channel") == "both", "验证码通知要同时走外部推送与站内"
+        assert notify_params.get("once_per_day") is False, (
+            "每次 captcha episode 都要发一次，不能按天去重"
+        )
+        assert "{{run_id}}" in str(notify_params.get("dedupe_key")), (
+            "同一 run 内去重、跨 run 可再发：dedupe_key 需带 run_id"
+        )
+
+        others_loops = [
+            step
+            for step in action_data["steps"]
+            if step.get("action_id") == "loop"
+            and "others" in str((step.get("params") or {}).get("loop_items_var", ""))
+        ]
+        assert len(others_loops) == 1
+        loop_params = others_loops[0]["params"]
+        assert loop_params.get("max_duration_seconds") == 7200, (
+            "30 分钟等待 + 正常执行可能超过 1 小时，外层循环时长上限需提高到 7200"
+        )
+        break_fields = {
+            rule["condition"]["field"]
+            for rule in loop_params["break_condition"]["rules"]
+        }
+        assert "captcha_abort" in break_fields
+        assert "captcha_required" not in break_fields, (
+            "captcha_required 只用于记录/通知，不得在等待前打断循环"
+        )
 
     def test_space_nickname_selector_used(self, action_data):
         """空间页昵称取值必须用 .upinfo-detail__top .nickname（wait + get_text 各一处）"""
@@ -840,7 +921,13 @@ class TestSelectorsStatic:
 
         keys = {(n.get("params") or {}).get("dedupe_key") for n in notifies}
         assert {"llm_key_invalid", "llm_quota_exhausted", "llm_rate_limited"} <= keys
-        for n in notifies:
+        by_key = {
+            (n.get("params") or {}).get("dedupe_key"): n
+            for n in notifies
+            if str((n.get("params") or {}).get("dedupe_key") or "").startswith("llm_")
+        }
+        assert by_key, "缺少 LLM 失败通知"
+        for key, n in by_key.items():
             params = n.get("params") or {}
             assert params.get("once_per_day") is True, "循环里必须按天去重，否则会刷屏"
             assert params.get("level") in (1, 2, 3)

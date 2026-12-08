@@ -12,7 +12,7 @@
   "id": 2,
   "action_id": 104682832,
   "name": "参与B站抽奖",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "action_type": "COMPOSITE",
   "parameters_schema": [],
   "steps": [
@@ -21,7 +21,11 @@
         "message": "开始参与B站抽奖"
       },
       "action_id": "print",
-      "action_type": "print"
+      "action_type": "print",
+      "input_vars": {
+        "captcha_wait_done": false,
+        "captcha_abort": false
+      }
     },
     {
       "retry": 1,
@@ -426,7 +430,12 @@
               "rs_found": false,
               "rs_card_count": 0,
               "rs_joined_count": 0,
-              "action_reserve": ""
+              "action_reserve": "",
+              "rs_sid_card_count": 0,
+              "rs_sid_attr_card_count": 0,
+              "rs_unjoined_count": 0,
+              "rs_joined_total_before": 0,
+              "rs_joined_total_after": 0
             }
           },
           {
@@ -486,7 +495,7 @@
                       {
                         "params": {
                           "locator": {
-                            "value": ".subscribe-section-warp[data-sid=\"{{rs_item.reserve_sid}}\"] button.btn:has-text(\"已预约\")"
+                            "value": ".subscribe-section-warp[data-sid=\"{{rs_item.reserve_sid}}\"]"
                           },
                           "kind": "count",
                           "missing": "ignore",
@@ -495,43 +504,28 @@
                         "action_id": "element_state",
                         "action_type": "element_state",
                         "output_vars": [
-                          "rs_joined_count"
+                          "rs_sid_card_count"
                         ]
                       },
                       {
                         "params": {
-                          "expression": "rs_joined_count > 0",
+                          "locator": {
+                            "value": ".subscribe-section-warp[data-sid]:visible"
+                          },
+                          "kind": "count",
+                          "missing": "ignore",
+                          "timeout": 0
+                        },
+                        "action_id": "element_state",
+                        "action_type": "element_state",
+                        "output_vars": [
+                          "rs_sid_attr_card_count"
+                        ]
+                      },
+                      {
+                        "params": {
+                          "expression": "rs_sid_card_count > 0",
                           "TrueBranch": [
-                            {
-                              "params": {
-                                "message": "检测到「已预约」，本轮无需点击"
-                              },
-                              "action_id": "print",
-                              "action_type": "print",
-                              "input_vars": {
-                                "rs_value": true,
-                                "rs_joined": true,
-                                "rs_already": true,
-                                "rs_found": true,
-                                "action_reserve": "已预约"
-                              }
-                            }
-                          ],
-                          "FalseBranch": [
-                            {
-                              "params": {
-                                "locator": {
-                                  "value": ".subscribe-section-warp[data-sid=\"{{rs_item.reserve_sid}}\"] button.btn"
-                                },
-                                "timeout": 15000
-                              },
-                              "action_id": "click",
-                              "action_type": "click",
-                              "on_error": "continue",
-                              "input_vars": {
-                                "rs_already": false
-                              }
-                            },
                             {
                               "params": {
                                 "locator": {
@@ -539,7 +533,7 @@
                                 },
                                 "kind": "count",
                                 "missing": "ignore",
-                                "timeout": 4000
+                                "timeout": 0
                               },
                               "action_id": "element_state",
                               "action_type": "element_state",
@@ -553,13 +547,14 @@
                                 "TrueBranch": [
                                   {
                                     "params": {
-                                      "message": "预约点击已生效"
+                                      "message": "检测到「已预约」，本轮无需点击"
                                     },
                                     "action_id": "print",
                                     "action_type": "print",
                                     "input_vars": {
                                       "rs_value": true,
                                       "rs_joined": true,
+                                      "rs_already": true,
                                       "rs_found": true,
                                       "action_reserve": "已预约"
                                     }
@@ -568,22 +563,247 @@
                                 "FalseBranch": [
                                   {
                                     "params": {
-                                      "message": "点击后未出现「已预约」，准备重试"
+                                      "locator": {
+                                        "value": ".subscribe-section-warp[data-sid=\"{{rs_item.reserve_sid}}\"] button.btn"
+                                      },
+                                      "timeout": 15000
                                     },
-                                    "action_id": "print",
-                                    "action_type": "print"
+                                    "action_id": "click",
+                                    "action_type": "click",
+                                    "on_error": "continue",
+                                    "input_vars": {
+                                      "rs_already": false
+                                    }
+                                  },
+                                  {
+                                    "params": {
+                                      "locator": {
+                                        "value": ".subscribe-section-warp[data-sid=\"{{rs_item.reserve_sid}}\"] button.btn:has-text(\"已预约\")"
+                                      },
+                                      "kind": "count",
+                                      "missing": "ignore",
+                                      "timeout": 4000
+                                    },
+                                    "action_id": "element_state",
+                                    "action_type": "element_state",
+                                    "output_vars": [
+                                      "rs_joined_count"
+                                    ]
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "rs_joined_count > 0",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "message": "预约点击已生效"
+                                          },
+                                          "action_id": "print",
+                                          "action_type": "print",
+                                          "input_vars": {
+                                            "rs_value": true,
+                                            "rs_joined": true,
+                                            "rs_found": true,
+                                            "action_reserve": "已预约"
+                                          }
+                                        }
+                                      ],
+                                      "FalseBranch": [
+                                        {
+                                          "params": {
+                                            "message": "点击后未出现「已预约」，准备重试"
+                                          },
+                                          "action_id": "print",
+                                          "action_type": "print"
+                                        }
+                                      ]
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else"
+                                  },
+                                  {
+                                    "params": {
+                                      "timeout": 1000
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait"
                                   }
                                 ]
                               },
                               "action_id": "if_else",
                               "action_type": "if_else"
-                            },
+                            }
+                          ],
+                          "FalseBranch": [
                             {
                               "params": {
-                                "timeout": 1000
+                                "expression": "rs_sid_attr_card_count == 0",
+                                "TrueBranch": [
+                                  {
+                                    "params": {
+                                      "locator": {
+                                        "value": ".subscribe-section-warp button.btn:not(:has-text(\"已预约\")):visible"
+                                      },
+                                      "kind": "count",
+                                      "missing": "ignore",
+                                      "timeout": 0
+                                    },
+                                    "action_id": "element_state",
+                                    "action_type": "element_state",
+                                    "output_vars": [
+                                      "rs_unjoined_count"
+                                    ]
+                                  },
+                                  {
+                                    "params": {
+                                      "locator": {
+                                        "value": ".subscribe-section-warp button.btn:has-text(\"已预约\"):visible"
+                                      },
+                                      "kind": "count",
+                                      "missing": "ignore",
+                                      "timeout": 0
+                                    },
+                                    "action_id": "element_state",
+                                    "action_type": "element_state",
+                                    "output_vars": [
+                                      "rs_joined_total_before"
+                                    ]
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "rs_unjoined_count == 0",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "expression": "rs_joined_total_before > 0",
+                                            "TrueBranch": [
+                                              {
+                                                "params": {
+                                                  "message": "页面无 data-sid 属性：可见预约卡片均已预约（兜底判定）"
+                                                },
+                                                "action_id": "print",
+                                                "action_type": "print",
+                                                "input_vars": {
+                                                  "rs_value": true,
+                                                  "rs_joined": true,
+                                                  "rs_already": true,
+                                                  "rs_found": true,
+                                                  "action_reserve": "已预约"
+                                                }
+                                              }
+                                            ],
+                                            "FalseBranch": [
+                                              {
+                                                "params": {
+                                                  "message": "页面无 data-sid 属性且没有可点击的预约按钮，准备重试"
+                                                },
+                                                "action_id": "print",
+                                                "action_type": "print"
+                                              },
+                                              {
+                                                "params": {
+                                                  "timeout": 1000
+                                                },
+                                                "action_id": "wait",
+                                                "action_type": "wait"
+                                              }
+                                            ]
+                                          },
+                                          "action_id": "if_else",
+                                          "action_type": "if_else"
+                                        }
+                                      ],
+                                      "FalseBranch": [
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".subscribe-section-warp button.btn:not(:has-text(\"已预约\")):visible",
+                                              "pick": "first"
+                                            },
+                                            "timeout": 15000
+                                          },
+                                          "action_id": "click",
+                                          "action_type": "click",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".subscribe-section-warp button.btn:has-text(\"已预约\"):visible"
+                                            },
+                                            "kind": "count",
+                                            "missing": "ignore",
+                                            "timeout": 4000
+                                          },
+                                          "action_id": "element_state",
+                                          "action_type": "element_state",
+                                          "output_vars": [
+                                            "rs_joined_total_after"
+                                          ]
+                                        },
+                                        {
+                                          "params": {
+                                            "expression": "rs_joined_total_after > rs_joined_total_before",
+                                            "TrueBranch": [
+                                              {
+                                                "params": {
+                                                  "message": "兜底点击已生效（出现新的「已预约」）"
+                                                },
+                                                "action_id": "print",
+                                                "action_type": "print",
+                                                "input_vars": {
+                                                  "rs_value": true,
+                                                  "rs_joined": true,
+                                                  "rs_found": true,
+                                                  "action_reserve": "已预约"
+                                                }
+                                              }
+                                            ],
+                                            "FalseBranch": [
+                                              {
+                                                "params": {
+                                                  "message": "兜底点击后未出现「已预约」，准备重试"
+                                                },
+                                                "action_id": "print",
+                                                "action_type": "print"
+                                              },
+                                              {
+                                                "params": {
+                                                  "timeout": 1000
+                                                },
+                                                "action_id": "wait",
+                                                "action_type": "wait"
+                                              }
+                                            ]
+                                          },
+                                          "action_id": "if_else",
+                                          "action_type": "if_else"
+                                        }
+                                      ]
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else"
+                                  }
+                                ],
+                                "FalseBranch": [
+                                  {
+                                    "params": {
+                                      "message": "页面存在 data-sid 属性但目标卡片未出现（sid={{rs_item.reserve_sid}}），不误点其它卡片，准备重试"
+                                    },
+                                    "action_id": "print",
+                                    "action_type": "print"
+                                  },
+                                  {
+                                    "params": {
+                                      "timeout": 1000
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait"
+                                  }
+                                ]
                               },
-                              "action_id": "wait",
-                              "action_type": "wait"
+                              "action_id": "if_else",
+                              "action_type": "if_else"
                             }
                           ]
                         },
@@ -655,7 +875,7 @@
           },
           {
             "params": {
-              "message": "【预约抽奖】本轮结果 sid={{rs_item.reserve_sid}} url={{rs_item.reserve_url}}\n跳过原因={{skip_reason}}\njoined={{rs_joined}} 已预约过={{rs_already}} 找到元素={{rs_found}}\n动作：预约={{action_reserve}}",
+              "message": "【预约抽奖】本轮结果 sid={{rs_item.reserve_sid}} url={{rs_item.reserve_url}}\n跳过原因={{skip_reason}}\njoined={{rs_joined}} 已预约过={{rs_already}} 找到元素={{rs_found}}\nsid卡片={{rs_sid_card_count}} 页面sid属性卡片={{rs_sid_attr_card_count}} 未预约按钮={{rs_unjoined_count}}\n动作：预约={{action_reserve}}",
               "log": {
                 "enabled": true,
                 "record_params": false,
@@ -2536,7 +2756,7 @@
                                   "nodes"
                                 ],
                                 "captcha_locator": {
-                                  "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
+                                  "value": "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, .bili-wordverify-bg, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
                                 }
                               },
                               "action_id": "wait_for_response",
@@ -2755,7 +2975,7 @@
                                         "nodes"
                                       ],
                                       "captcha_locator": {
-                                        "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
+                                        "value": "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, .bili-wordverify-bg, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
                                       }
                                     },
                                     "action_id": "wait_for_response",
@@ -2974,7 +3194,7 @@
                                               "nodes"
                                             ],
                                             "captcha_locator": {
-                                              "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
+                                              "value": "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, .bili-wordverify-bg, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
                                             }
                                           },
                                           "action_id": "wait_for_response",
@@ -3472,7 +3692,7 @@
                                   {
                                     "params": {
                                       "locator": {
-                                        "value": "bili-captcha, #bili-captcha, .bili-captcha, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"], iframe[src*=\"gaia\"], [data-v-risk]"
+                                        "value": "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, .bili-wordverify-bg, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
                                       },
                                       "state": "visible",
                                       "timeout": 2000
@@ -3486,7 +3706,7 @@
                                   },
                                   {
                                     "params": {
-                                      "message": "【第三方评论抽奖】评论未生效：评论区作者={{latest_comment_users_text}}、我的昵称={{self_nickname}}、出现验证码={{captcha_shown}}、评论接口 ok={{reply_ok}}/status={{reply_status}} → 无验证码记skipped终态防重复评论，有验证码记 captcha_required 并停止本轮重试",
+                                      "message": "【第三方评论抽奖】评论未生效：评论区作者={{latest_comment_users_text}}、我的昵称={{self_nickname}}、出现验证码={{captcha_shown}}、评论接口 ok={{reply_ok}}/status={{reply_status}} → 无验证码记skipped终态防重复评论，有验证码发送通知并暂停30分钟等待人工处理",
                                       "log": {
                                         "enabled": true,
                                         "record_params": false,
@@ -3508,47 +3728,189 @@
                                       "TrueBranch": [
                                         {
                                           "params": {
-                                            "message": "【第三方评论抽奖】检测到B站风控验证码（captcha_required）：dynId={{oth_item.dynId}} → 停止本轮后续重试，等待人工处理验证码",
-                                            "log": {
-                                              "enabled": true,
-                                              "record_params": false,
-                                              "record_result": true,
-                                              "record_variables": false,
-                                              "only_on_error": false,
-                                              "max_payload_length": 4000
-                                            }
+                                            "expression": "captcha_wait_done == false",
+                                            "TrueBranch": [
+                                              {
+                                                "params": {
+                                                  "message": "【第三方评论抽奖】检测到B站评论验证码（BiliWordVerify），已发送通知并暂停30分钟等待人工处理：dynId={{oth_item.dynId}}",
+                                                  "log": {
+                                                    "enabled": true,
+                                                    "record_params": false,
+                                                    "record_result": true,
+                                                    "record_variables": false,
+                                                    "only_on_error": false,
+                                                    "max_payload_length": 4000
+                                                  }
+                                                },
+                                                "action_id": "print",
+                                                "action_type": "print",
+                                                "input_vars": {
+                                                  "skip_reason": "captcha_required",
+                                                  "captcha_required": true,
+                                                  "record_note": "failed：检测到B站评论验证码(captcha_required)，已通知并暂停30分钟等待人工处理"
+                                                }
+                                              },
+                                              {
+                                                "params": {
+                                                  "success": false,
+                                                  "resource_id": "{{oth_item.dynId}}",
+                                                  "resource_type": "bili_lottery_others",
+                                                  "status": "failed",
+                                                  "fail_reason": "captcha_required：检测到B站评论验证码，暂停30分钟等待人工处理，当前动态评论未发出"
+                                                },
+                                                "action_id": "mark_resource_result",
+                                                "action_type": "mark_resource_result",
+                                                "on_error": "continue"
+                                              },
+                                              {
+                                                "params": {
+                                                  "level": 3,
+                                                  "title": "B站评论验证码：已发送通知并暂停30分钟等待人工处理",
+                                                  "content": "工作流「参与B站抽奖」在第三方评论发布时检测到B站评论验证码（BiliWordVerify）。动态：{{oth_item.dynamicUrl}}；dynId：{{oth_item.dynId}}；评论：{{comment_text}}；处理：已发送通知并暂停30分钟等待人工处理，验证码消失后继续处理剩余动态，仍存在则停止本轮循环。",
+                                                  "channel": "both",
+                                                  "dedupe_key": "bili_captcha_required_{{run_id}}",
+                                                  "once_per_day": false
+                                                },
+                                                "action_id": "notify",
+                                                "action_type": "notify",
+                                                "on_error": "continue"
+                                              },
+                                              {
+                                                "params": {
+                                                  "count": 6,
+                                                  "loopBranch": [
+                                                    {
+                                                      "params": {
+                                                        "timeout": 300000
+                                                      },
+                                                      "action_id": "wait",
+                                                      "action_type": "wait"
+                                                    }
+                                                  ],
+                                                  "name": "等待B站评论验证码人工处理（30分钟）",
+                                                  "loop_source": "fixed_count"
+                                                },
+                                                "action_id": "loop",
+                                                "action_type": "loop",
+                                                "on_error": "continue"
+                                              },
+                                              {
+                                                "params": {
+                                                  "message": "【第三方评论抽奖】30分钟等待结束，重新检查评论验证码：dynId={{oth_item.dynId}}"
+                                                },
+                                                "action_id": "print",
+                                                "action_type": "print",
+                                                "input_vars": {
+                                                  "captcha_wait_done": true,
+                                                  "captcha_after_wait": false
+                                                }
+                                              },
+                                              {
+                                                "params": {
+                                                  "locator": {
+                                                    "value": "#bili-wordverify-box"
+                                                  },
+                                                  "state": "visible",
+                                                  "timeout": 2000
+                                                },
+                                                "action_id": "wait",
+                                                "action_type": "wait",
+                                                "output_vars": [
+                                                  "captcha_after_wait"
+                                                ],
+                                                "on_error": "continue"
+                                              },
+                                              {
+                                                "params": {
+                                                  "expression": "captcha_after_wait == true",
+                                                  "TrueBranch": [
+                                                    {
+                                                      "params": {
+                                                        "message": "【第三方评论抽奖】等待30分钟后验证码仍存在（captcha_abort）：dynId={{oth_item.dynId}} → 停止本轮循环，保留通知与失败记录，等待人工处理",
+                                                        "log": {
+                                                          "enabled": true,
+                                                          "record_params": false,
+                                                          "record_result": true,
+                                                          "record_variables": false,
+                                                          "only_on_error": false,
+                                                          "max_payload_length": 4000
+                                                        }
+                                                      },
+                                                      "action_id": "print",
+                                                      "action_type": "print",
+                                                      "input_vars": {
+                                                        "captcha_abort": true,
+                                                        "captcha_required": true,
+                                                        "skip_reason": "captcha_abort",
+                                                        "record_note": "failed：等待30分钟后B站评论验证码仍存在，已停止本轮循环"
+                                                      }
+                                                    }
+                                                  ],
+                                                  "FalseBranch": [
+                                                    {
+                                                      "params": {
+                                                        "message": "【第三方评论抽奖】等待30分钟后验证码已消失，继续处理剩余动态：dynId={{oth_item.dynId}}（当前动态评论未发出，记 failed）",
+                                                        "log": {
+                                                          "enabled": true,
+                                                          "record_params": false,
+                                                          "record_result": true,
+                                                          "record_variables": false,
+                                                          "only_on_error": false,
+                                                          "max_payload_length": 4000
+                                                        }
+                                                      },
+                                                      "action_id": "print",
+                                                      "action_type": "print",
+                                                      "input_vars": {
+                                                        "captcha_required": false,
+                                                        "skip_reason": "captcha_required",
+                                                        "record_note": "failed：等待30分钟后验证码已消失，但当前动态评论未发出，继续处理剩余动态"
+                                                      }
+                                                    }
+                                                  ]
+                                                },
+                                                "action_id": "if_else",
+                                                "action_type": "if_else",
+                                                "on_error": "continue"
+                                              }
+                                            ],
+                                            "FalseBranch": [
+                                              {
+                                                "params": {
+                                                  "message": "【第三方评论抽奖】同一 run 已等待过验证码，不重复等待/通知：dynId={{oth_item.dynId}} → 当前动态记 failed，继续处理剩余动态",
+                                                  "log": {
+                                                    "enabled": true,
+                                                    "record_params": false,
+                                                    "record_result": true,
+                                                    "record_variables": false,
+                                                    "only_on_error": false,
+                                                    "max_payload_length": 4000
+                                                  }
+                                                },
+                                                "action_id": "print",
+                                                "action_type": "print",
+                                                "input_vars": {
+                                                  "skip_reason": "captcha_required",
+                                                  "captcha_required": true,
+                                                  "record_note": "failed：同一 run 已等待过验证码，当前动态评论未发出，不重复等待"
+                                                }
+                                              },
+                                              {
+                                                "params": {
+                                                  "success": false,
+                                                  "resource_id": "{{oth_item.dynId}}",
+                                                  "resource_type": "bili_lottery_others",
+                                                  "status": "failed",
+                                                  "fail_reason": "captcha_required：同一 run 已等待过验证码，当前动态评论未发出"
+                                                },
+                                                "action_id": "mark_resource_result",
+                                                "action_type": "mark_resource_result",
+                                                "on_error": "continue"
+                                              }
+                                            ]
                                           },
-                                          "action_id": "print",
-                                          "action_type": "print",
-                                          "input_vars": {
-                                            "skip_reason": "captcha_required",
-                                            "captcha_required": true,
-                                            "record_note": "failed：出现B站风控验证码(captcha_required)，已停止本轮后续重试"
-                                          }
-                                        },
-                                        {
-                                          "params": {
-                                            "level": 3,
-                                            "title": "B站评论触发风控验证码，已停止重试",
-                                            "content": "工作流「参与B站抽奖」在第三方评论发布时检测到B站风控验证码（captcha_required）。\n动态：{{oth_item.dynamicUrl}}\ndynId：{{oth_item.dynId}}\n评论：{{comment_text}}\n处理：已停止本轮后续重试并把该动态记为 failed，请人工完成验证码后下一轮再跑。",
-                                            "channel": "both",
-                                            "dedupe_key": "bili_captcha_required",
-                                            "once_per_day": true
-                                          },
-                                          "action_id": "notify",
-                                          "action_type": "notify",
-                                          "on_error": "continue"
-                                        },
-                                        {
-                                          "params": {
-                                            "success": false,
-                                            "resource_id": "{{oth_item.dynId}}",
-                                            "resource_type": "bili_lottery_others",
-                                            "status": "failed",
-                                            "fail_reason": "captcha_required：出现B站风控验证码，停止本轮重试"
-                                          },
-                                          "action_id": "mark_resource_result",
-                                          "action_type": "mark_resource_result",
+                                          "action_id": "if_else",
+                                          "action_type": "if_else",
                                           "on_error": "continue"
                                         }
                                       ],
@@ -3842,7 +4204,7 @@
         "loop_item_var": "oth_item",
         "loop_items_var": "others_data.items",
         "iteration_wait_seconds": "{{loop_iteration_wait_seconds}}",
-        "max_duration_seconds": 3600,
+        "max_duration_seconds": 7200,
         "break_condition": {
           "logic": "OR",
           "rules": [
@@ -3857,7 +4219,7 @@
             {
               "logic": "AND",
               "condition": {
-                "field": "captcha_required",
+                "field": "captcha_abort",
                 "condition_value": true,
                 "condition_value_type": "BOOLEAN"
               }
@@ -3878,7 +4240,7 @@
     }
   ],
   "is_composite": 0,
-  "description": "判断登录→取预约/官方/第三方抽奖数据→预约随机打乱、转发类按动态主键(dynId)从大到小→预约/转发/点赞/关注，纯DOM操作，记录已参与动态防重复，每轮循环结束均有固定等待，抄评论取评论区已加载的全部评论并剔除UP主评论与置顶评论后随机选一条，LLM评论生成时提供我的昵称/UP主昵称/动态正文/热门评论上下文（需在工作流中运行以启用去重）｜输入变量 reserve_only_grand / official_only_grand / others_only_grand：分类型只抽大奖（true=该类仅取大奖，false/缺省=该类全部有效抽奖）｜第三方抽奖取数固定排除官方抽奖数据（officialLotType 为预约/充电/官方抽奖的记录）｜评论发布后若未拿到接口响应/输入框仍有内容，本轮内自动重试提交（重新键入 → 刷新页面重填），不再留到下一轮",
+  "description": "判断登录→取预约/官方/第三方抽奖数据→预约随机打乱、转发类按动态主键(dynId)从大到小→预约/转发/点赞/关注，纯DOM操作，记录已参与动态防重复，每轮循环结束均有固定等待，抄评论取评论区已加载的全部评论并剔除UP主评论与置顶评论后随机选一条，LLM评论生成时提供我的昵称/UP主昵称/动态正文/热门评论上下文（需在工作流中运行以启用去重）｜输入变量 reserve_only_grand / official_only_grand / others_only_grand：分类型只抽大奖（true=该类仅取大奖，false/缺省=该类全部有效抽奖）｜第三方抽奖取数固定排除官方抽奖数据（officialLotType 为预约/充电/官方抽奖的记录）｜评论发布后若未拿到接口响应/输入框仍有内容，本轮内自动重试提交（重新键入 → 刷新页面重填），不再留到下一轮｜预约页无 data-sid 属性时回落点击第一张可见的未预约卡片；页面存在 data-sid 但目标卡片未出现时不误点其它卡片，留待下一轮重试",
   "icon_series": 0,
   "icon_id": 0,
   "input_vars": [

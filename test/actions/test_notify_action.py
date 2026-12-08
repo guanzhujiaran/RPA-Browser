@@ -122,6 +122,33 @@ async def test_once_per_day_false_dedupes_in_process(channels):
 
 
 @pytest.mark.asyncio
+async def test_missing_user_config_skips_push_keeps_inbox(monkeypatch):
+    """没有 per-user 推送配置：不回落全局，跳过外部推送，站内通知照常"""
+    publish = AsyncMock(return_value=True)
+    push = AsyncMock(return_value=None)
+    monkeypatch.setattr(notify_mod, "publish_notify", publish)
+    monkeypatch.setattr(notify_mod.push_msg, "send", push)
+
+    class _BrowserSvc:
+        def __init__(self, mid):
+            self.mid = mid
+
+        async def get_notification_config(self, session):
+            return None
+
+    monkeypatch.setattr(notify_mod, "BrowserService", _BrowserSvc)
+
+    result = await run_notify(
+        NotifyParams(title="无推送配置", content="x", dedupe_key="no_push_conf")
+    )
+
+    assert result.success
+    assert result.data.push_sent is False
+    assert result.data.inbox_sent is True
+    assert push.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_empty_title_fails(channels):
     result = await run_notify(NotifyParams(title="   "))
 

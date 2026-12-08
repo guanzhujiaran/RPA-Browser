@@ -36,6 +36,10 @@ ACTION_JSON_PATH = (
 #: 实际文档由 page.route 拦截注入，不会发起真实网络请求。
 TEST_URL = "https://example.com/rpa-reserve-test"
 CARD_TEMPLATE = '<div class="subscribe-section-warp" data-sid="123">{}</div>'
+#: 页面没有 data-sid 属性时的卡片（旧版动作会回落第一张未预约卡片）
+CARD_TEMPLATE_NO_SID = '<div class="subscribe-section-warp">{}</div>'
+#: 有 data-sid 属性但都不是目标 sid（目标卡片缺失时不应误点其它卡片）
+CARD_TEMPLATE_OTHER_SID = '<div class="subscribe-section-warp" data-sid="999">{}</div>'
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +121,50 @@ SCENARIOS: tuple[ReserveScenario, ...] = (
         expected_already=False,
         expected_action_reserve="",
         expected_clicks=None,
+    ),
+    ReserveScenario(
+        name="无sid属性-未预约-一次点击即生效",
+        html=CARD_TEMPLATE_NO_SID.format(
+            CLICK_COUNTER
+            + _on_click(
+                "document.getElementById('clicks').textContent=++n;"
+                "this.textContent='已预约'"
+            )
+        ),
+        expected_joined=True,
+        expected_value=True,
+        expected_found=True,
+        expected_already=False,
+        expected_action_reserve="已预约",
+        expected_clicks=1,
+    ),
+    ReserveScenario(
+        name="无sid属性-可见卡片均已预约-不点击",
+        html=CARD_TEMPLATE_NO_SID.format(
+            CLICK_COUNTER + '<button class="btn">已预约</button>'
+        ),
+        expected_joined=True,
+        expected_value=True,
+        expected_found=True,
+        expected_already=True,
+        expected_action_reserve="已预约",
+        expected_clicks=0,
+    ),
+    ReserveScenario(
+        name="有sid属性但目标卡片缺失-不误点其它卡片",
+        html=CARD_TEMPLATE_OTHER_SID.format(
+            CLICK_COUNTER
+            + _on_click(
+                "document.getElementById('clicks').textContent=++n;"
+                "this.textContent='已预约'"
+            )
+        ),
+        expected_joined=False,
+        expected_value=False,
+        expected_found=True,
+        expected_already=False,
+        expected_action_reserve="",
+        expected_clicks=0,
     ),
 )
 

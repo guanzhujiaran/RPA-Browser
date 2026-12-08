@@ -213,6 +213,9 @@ class ExecutionEngine:
 
             scope = Scope(req.variables)
             scope.set("execute_steps_func", self.execute_steps)
+            # 运行标识暴露给步骤模板：通知等动作可按 run 粒度做去重
+            # （同一次运行内只发一次，不同运行各自独立）。
+            scope.set("run_id", exec_id)
             # 协作式停止钩子：按本次运行的 execution_id 查询取消注册表，
             # 使 Pipeline / LoopStep 能在步骤边界响应「手动停止」（见 cancellation.py）
             scope.cancel_check = lambda: cancellation_registry.is_cancelled(exec_id)

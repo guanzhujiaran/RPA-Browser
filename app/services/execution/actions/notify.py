@@ -115,7 +115,7 @@ class NotifyAction(BaseAction[NotifyParams]):
         inbox_sent = False
         push_sent = False
 
-        # ── 通道一：外部推送（未配置渠道时静默跳过）──
+        # ── 通道一：外部推送（未配置 per-user 渠道时跳过，仅保留站内通知）──
         if p.channel in ("both", "push"):
             try:
                 async with DatabaseSessionManager.async_session() as session:
@@ -132,7 +132,10 @@ class NotifyAction(BaseAction[NotifyParams]):
                     )
                     push_sent = True
                 else:
-                    logger.info(f"[NotifyAction] 未配置外部推送，跳过: mid={mid}")
+                    logger.info(
+                        f"[NotifyAction] 未配置 per-user 推送渠道，跳过外部推送"
+                        f"（仅站内通知）: mid={mid}"
+                    )
             except Exception as exc:  # noqa: BLE001 - 通知失败绝不影响业务
                 logger.warning(f"[NotifyAction] 外部推送异常: mid={mid}, error={exc}")
 
