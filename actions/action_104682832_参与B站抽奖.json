@@ -2429,7 +2429,7 @@
                           },
                           "trim": true,
                           "model_locator": {
-                            "value": "bili-comment-box:has(.brt-editor)",
+                            "value": "bili-comment-box:has(.brt-editor:visible)",
                             "pick": "first"
                           },
                           "model_properties": [
@@ -2528,7 +2528,7 @@
                                 "trigger_frame_stall_policy": "fail",
                                 "trigger_dispatch_event": true,
                                 "trigger_model_locator": {
-                                  "value": "bili-comment-box:has(.brt-editor)",
+                                  "value": "bili-comment-box:has(.brt-editor:visible)",
                                   "pick": "first"
                                 },
                                 "trigger_model_properties": [
@@ -2658,7 +2658,7 @@
                                       "timeout": 5000,
                                       "trim": true,
                                       "model_locator": {
-                                        "value": "bili-comment-box:has(.brt-editor)",
+                                        "value": "bili-comment-box:has(.brt-editor:visible)",
                                         "pick": "first"
                                       },
                                       "model_properties": [
@@ -2747,7 +2747,7 @@
                                       "trigger_frame_stall_policy": "fail",
                                       "trigger_dispatch_event": true,
                                       "trigger_model_locator": {
-                                        "value": "bili-comment-box:has(.brt-editor)",
+                                        "value": "bili-comment-box:has(.brt-editor:visible)",
                                         "pick": "first"
                                       },
                                       "trigger_model_properties": [
@@ -2877,7 +2877,7 @@
                                             },
                                             "trim": true,
                                             "model_locator": {
-                                              "value": "bili-comment-box:has(.brt-editor)",
+                                              "value": "bili-comment-box:has(.brt-editor:visible)",
                                               "pick": "first"
                                             },
                                             "model_properties": [
@@ -2966,7 +2966,7 @@
                                             "trigger_frame_stall_policy": "fail",
                                             "trigger_dispatch_event": true,
                                             "trigger_model_locator": {
-                                              "value": "bili-comment-box:has(.brt-editor)",
+                                              "value": "bili-comment-box:has(.brt-editor:visible)",
                                               "pick": "first"
                                             },
                                             "trigger_model_properties": [
@@ -3677,7 +3677,7 @@
                                 },
                                 "trim": true,
                                 "model_locator": {
-                                  "value": "bili-comment-box:has(.brt-editor)",
+                                  "value": "bili-comment-box:has(.brt-editor:visible)",
                                   "pick": "first"
                                 },
                                 "model_properties": [
