@@ -12,7 +12,7 @@
   "id": 2,
   "action_id": 104682832,
   "name": "参与B站抽奖",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "action_type": "COMPOSITE",
   "parameters_schema": [],
   "steps": [

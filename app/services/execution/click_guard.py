@@ -48,6 +48,7 @@ from app.models.execution.enums import FrameStallPolicyEnum
 from app.services.RPA_browser.session.page_health import (
     FrameProgress,
     probe_frame_progress,
+    restore_page_visibility,
 )
 
 #: 错误信息里用于区分「页面未产帧」的稳定标记（告警 / 日志检索都靠它）
@@ -57,10 +58,6 @@ FRAME_STALLED_MARKER = "page_frame_stalled"
 #: 正常都远小于配置 timeout。超过 ``timeout + 宽限`` 仍未返回，只能是页面冻结 /
 #: 无响应（实测可静默挂死数分钟），必须由外层截断。
 RESOLVE_GRACE_SECONDS: float = 1.5
-
-#: 帧探测判「冻结」后激活页面的上限（秒）：``bring_to_front`` 本身也可能因
-#: 渲染进程卡死而不返回，不能让它变成新的挂死点。
-REACTIVATE_TIMEOUT_SECONDS: float = 2.0
 
 #: 帧探测快照挂在页面对象上的属性名（按页隔离，避免全局字典持有页面引用）
 _FRAME_SNAPSHOT_ATTR = "_rpa_frame_progress_snapshot"
@@ -749,34 +746,24 @@ def invalidate_frame_state(page) -> None:
 async def _reactivate_and_reprobe(
     page, config: ClickGuardConfig, progress: FrameProgress
 ) -> FrameProgress:
-    """帧探测判冻结时先激活页面再复探一次（Xvfb 遮挡 / 后台会让 rAF 停掉）。
+    """帧探测判冻结时先恢复页面可见性再复探一次（Xvfb 遮挡 / 后台会让 rAF 停掉）。
 
     有头 Chromium 在窗口被遮挡或退到后台时 rAF 可能完全不触发，此时页面往往
     仍可正常交互；直接按 ``fail`` 收口会把「只是没在前台」误判成「渲染进程
-    冻结」。``bring_to_front`` 后复探仍有界：激活与探测各自带超时。
+    冻结」。恢复动作（bring_to_front / focus emulation / lifecycle active）与
+    复探各自有界，不会把护栏本身变成新的挂死点。
     """
-    activate = getattr(page, "bring_to_front", None)
-    if activate is None:
-        return progress
-    try:
-        task = asyncio.ensure_future(activate())
-        if not await wait_bounded(task, REACTIVATE_TIMEOUT_SECONDS):
-            logger.warning(
-                f"[ClickGuard] bring_to_front 超过 {REACTIVATE_TIMEOUT_SECONDS:.1f}s，跳过复探"
-            )
-            return progress
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 激活失败不改变原判定
-        logger.debug(f"[ClickGuard] bring_to_front 失败（忽略）: {exc}")
-        return progress
+    recovery = await restore_page_visibility(page)
+    logger.warning(
+        f"[ClickGuard] 帧冻结，已尝试恢复页面可见性: {recovery.describe()}"
+    )
 
     invalidate_frame_state(page)
     reprogress = await probe_frame_progress(
         page, window_ms=config.frame_probe_window_ms
     )
     logger.warning(
-        f"[ClickGuard] 激活窗口后复探：{progress.describe()} → {reprogress.describe()}"
+        f"[ClickGuard] 恢复页面后复探：{progress.describe()} → {reprogress.describe()}"
     )
     return reprogress
 

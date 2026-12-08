@@ -16,17 +16,21 @@ Chrome 的 renderer 进程可能因内存压力 / 渲染异常直接崩溃，Pla
 - ``attach_crash_watcher``：页面创建处统一挂 ``crash`` 事件，崩溃即打标；
 - ``is_crashed`` / ``is_usable``：健康判定（关闭 + 崩溃）；
 - ``is_crash_error``：从异常文本识别崩溃（事件回调可能晚于异常到达，双保险）；
-- ``recover_page``：在同一个 context 下重建页面（调用方负责重绑别名）。
+- ``recover_page``：在同一个 context 下重建页面（调用方负责重绑别名）；
+- ``probe_page_visibility`` / ``restore_page_visibility``：探测并恢复页面可见性
+  （有头 Chromium 在 Xvfb 下被遮挡 / 退到后台时 rAF 会停掉）。
 
 判定「崩溃」一律用**页面对象上的标记 + 异常文本**，不引入任何站点相关的 URL /
-选择器判断：任何页面都可能崩，任何页面都该能重建。
+选择器判断：任何页面都可能崩，任何页面都该能重建。可见性恢复同理：只操作窗口
+层级 / CDP 焦点与文档生命周期，不依赖任何站点结构。
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+import contextlib
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Final
 
 from loguru import logger
 
@@ -180,6 +184,231 @@ async def recover_page(
     return new_page
 
 
+#: 可见性探测 / 恢复动作各自的墙钟上限（秒）：页面冻结时它们同样不返回，
+#: 不能把「恢复」本身变成新的挂死点。
+_VISIBILITY_PROBE_TIMEOUT_SECONDS: Final[float] = 1.0
+_VISIBILITY_ACTION_TIMEOUT_SECONDS: Final[float] = 2.0
+
+#: CDP 会话 / 焦点模拟标记挂在页面对象上（按页隔离，避免全局字典持有页面引用）
+_CDP_SESSION_ATTR: Final[str] = "_rpa_visibility_cdp_session"
+_FOCUS_EMULATED_FLAG: Final[str] = "_rpa_focus_emulation_enabled"
+
+#: 可见性探测脚本（只读）：rAF 停掉时用它区分「页面被遮挡 / 退到后台」与「渲染进程冻结」。
+_VISIBILITY_PROBE_JS: Final[str] = """
+    () => {
+      if (typeof document === "undefined") {
+        return { visibilityState: null, hidden: null, hasFocus: null };
+      }
+      return {
+        visibilityState: document.visibilityState || null,
+        hidden: !!document.hidden,
+        hasFocus:
+          typeof document.hasFocus === "function" ? !!document.hasFocus() : null,
+      };
+    }
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class PageVisibility:
+    """一次页面可见性探测（纯诊断值对象）。"""
+
+    state: str | None = None
+    hidden: bool | None = None
+    has_focus: bool | None = None
+    error: str | None = None
+
+    @classmethod
+    def of(cls, raw: Any) -> "PageVisibility":
+        """唯一边界转换：JS 返回 → 值对象。"""
+        if not isinstance(raw, dict):
+            return cls(error="visibility 探测返回格式异常")
+        state = raw.get("visibilityState")
+        hidden = raw.get("hidden")
+        focus = raw.get("hasFocus")
+        return cls(
+            state=str(state) if state is not None else None,
+            hidden=hidden if isinstance(hidden, bool) else None,
+            has_focus=focus if isinstance(focus, bool) else None,
+        )
+
+    @property
+    def visible(self) -> bool | None:
+        """是否可见：None 表示无法判定（探测失败）。"""
+        return None if self.hidden is None else not self.hidden
+
+    def describe(self) -> str:
+        if self.error:
+            return f"可见性探测失败（{self.error}）"
+        hidden = "未知" if self.hidden is None else ("是" if self.hidden else "否")
+        focus = (
+            "未知"
+            if self.has_focus is None
+            else ("有焦点" if self.has_focus else "无焦点")
+        )
+        return (
+            f"visibilityState={self.state or '<未知>'} hidden={hidden} {focus}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VisibilityRecovery:
+    """一次可见性恢复的前后快照 + 实际执行过的动作（全部有界）。"""
+
+    before: PageVisibility = field(default_factory=PageVisibility)
+    after: PageVisibility = field(default_factory=PageVisibility)
+    actions: tuple[str, ...] = ()
+
+    @property
+    def recovered(self) -> bool | None:
+        """恢复后是否可见；None 表示无法判定（探测失败）。"""
+        return self.after.visible
+
+    def describe(self) -> str:
+        steps = "、".join(self.actions) if self.actions else "无"
+        return (
+            f"恢复前[{self.before.describe()}] "
+            f"执行[{steps}] 恢复后[{self.after.describe()}]"
+        )
+
+
+async def _bounded_call(awaitable: Any, timeout: float) -> tuple[bool, Any]:
+    """有界等待一个可等待对象；超时返回 ``(False, None)`` 并弃管。
+
+    与 ``click_guard.wait_bounded`` 同口径：Playwright 调用被取消后不保证返回，
+    所以超时后 **不 await 已取消的任务**。这里延迟导入，避免与 click_guard
+    形成循环依赖（后者需要本模块的帧探测）。
+    """
+    from app.services.execution.click_guard import wait_bounded
+
+    task = asyncio.ensure_future(awaitable)
+    if not await wait_bounded(task, max(0.0, timeout)):
+        return False, None
+    return True, await task
+
+
+async def probe_page_visibility(
+    page: "Page",
+    *,
+    timeout_seconds: float = _VISIBILITY_PROBE_TIMEOUT_SECONDS,
+) -> PageVisibility:
+    """只读探测页面当前可见性（有界；页面冻结时降级为带 error 的结果）。"""
+    if not is_usable(page):
+        return PageVisibility(error="页面不可用")
+    try:
+        done, raw = await _bounded_call(
+            page.evaluate(_VISIBILITY_PROBE_JS), timeout_seconds
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 纯诊断，失败降级
+        return PageVisibility(error=f"{type(exc).__name__}: {str(exc)[:160]}")
+    if not done:
+        return PageVisibility(error=f"探测超过 {timeout_seconds:.1f}s 已弃管")
+    return PageVisibility.of(raw)
+
+
+async def _cdp_session_for(page: "Page") -> Any:
+    """取（必要时创建）页面级 CDP 会话；不可用时返回 None（非 Chromium / 已失效）。"""
+    session = getattr(page, _CDP_SESSION_ATTR, None)
+    if session is not None:
+        return session
+    context = getattr(page, "context", None)
+    factory = getattr(context, "new_cdp_session", None)
+    if factory is None:
+        return None
+    try:
+        done, created = await _bounded_call(
+            factory(page), _VISIBILITY_ACTION_TIMEOUT_SECONDS
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 不支持的驱动按不可用处理
+        logger.debug(f"[PageHealth] 创建 CDP 会话失败（忽略）: {exc}")
+        return None
+    if not done or created is None:
+        return None
+    with contextlib.suppress(Exception):
+        setattr(page, _CDP_SESSION_ATTR, created)
+    return created
+
+
+async def _cdp_send(page: "Page", method: str, params: dict | None = None) -> bool:
+    """发送一条 CDP 命令（有界）；失败只记 debug，不改变调用方流程。"""
+    try:
+        session = await _cdp_session_for(page)
+        if session is None:
+            return False
+        done, _ = await _bounded_call(
+            session.send(method, params or {}), _VISIBILITY_ACTION_TIMEOUT_SECONDS
+        )
+        return bool(done)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 恢复是尽力而为
+        # 会话可能已随页面/上下文失效：丢弃缓存，下次重新建立
+        with contextlib.suppress(Exception):
+            setattr(page, _CDP_SESSION_ATTR, None)
+        logger.debug(f"[PageHealth] CDP {method} 失败（忽略）: {exc}")
+        return False
+
+
+async def restore_page_visibility(page: "Page") -> VisibilityRecovery:
+    """把页面重新拉回前台并保持「有焦点」，尽力让 rAF 恢复产帧（站点无关）。
+
+    有头 Chromium 在 Xvfb 下可能被窗口管理器判定为遮挡 / 后台：此时渲染线程
+    仍然活着，但 rAF 被节流到 0，Playwright 的 actionability 轮询会永远等不到
+    结论。三步都只解决「窗口/文档不可见」：
+
+    1. ``bring_to_front``：把目标页提到窗口栈最前；
+    2. ``Emulation.setFocusEmulationEnabled``：即使窗口被遮挡也保持页面聚焦，
+       是 Chromium 官方提供的后台渲染对策；
+    3. ``Page.setWebLifecycleState(active)``：把被冻结的文档唤醒。
+
+    所有动作各自有界（页面冻结时它们也可能不返回），失败只记录、不抛出；
+    返回恢复前后的可见性快照，供调用方判断是否值得继续重试。
+    """
+    before = await probe_page_visibility(page)
+    actions: list[str] = []
+
+    activate = getattr(page, "bring_to_front", None)
+    if activate is not None:
+        try:
+            done, _ = await _bounded_call(
+                activate(), _VISIBILITY_ACTION_TIMEOUT_SECONDS
+            )
+            actions.append("bring_to_front" if done else "bring_to_front(超时)")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 激活失败不改变原判定
+            actions.append(f"bring_to_front(失败:{type(exc).__name__})")
+    else:
+        actions.append("bring_to_front(不可用)")
+
+    if getattr(page, _FOCUS_EMULATED_FLAG, False):
+        actions.append("focus_emulation(已启用)")
+    elif await _cdp_send(
+        page, "Emulation.setFocusEmulationEnabled", {"enabled": True}
+    ):
+        with contextlib.suppress(Exception):
+            setattr(page, _FOCUS_EMULATED_FLAG, True)
+        actions.append("focus_emulation")
+    else:
+        actions.append("focus_emulation(不可用)")
+
+    if await _cdp_send(page, "Page.setWebLifecycleState", {"state": "active"}):
+        actions.append("lifecycle_active")
+    else:
+        actions.append("lifecycle_active(不可用)")
+
+    after = await probe_page_visibility(page)
+    logger.warning(
+        f"[PageHealth] 页面可见性恢复: 前[{before.describe()}] "
+        f"后[{after.describe()}] 步骤={actions}"
+    )
+    return VisibilityRecovery(before=before, after=after, actions=tuple(actions))
+
+
 @dataclass(frozen=True)
 class FrameProgress:
     """一次「页面是否在产帧」的探测结果（站点无关，只测渲染进度）。
@@ -191,13 +420,16 @@ class FrameProgress:
     - ``timed_out``：探测请求本身在「窗口 + 宽限」内都没能返回——渲染进程
       已经冻结到连 ``setTimeout`` 都跑不了，属于最严重的「不产帧」形态。
       **不能**把这种页面当成「探测失败、照常点击」，否则后续每次 Playwright
-      调用都会一直挂着（实测有 4 分钟无任何日志的静默挂死）。
+      调用都会一直挂着（实测有 4 分钟无任何日志的静默挂死）；
+    - ``visibility``：探测时 ``document.visibilityState``（hidden / visible 等）。
+      用于区分「只是被遮挡 / 退到后台」与真正的渲染进程冻结，也便于告警检索。
     """
 
     frames: int
     window_ms: float
     error: str | None = None
     timed_out: bool = False
+    visibility: str | None = None
 
     @property
     def stalled(self) -> bool:
@@ -214,7 +446,10 @@ class FrameProgress:
             return f"帧探测无响应（>{self.window_ms:.0f}ms，渲染进程疑似冻结）"
         if self.error is not None:
             return f"帧探测失败（{self.error}）"
-        return f"{self.window_ms:.0f}ms 内产帧 {self.frames} 次"
+        text = f"{self.window_ms:.0f}ms 内产帧 {self.frames} 次"
+        if self.visibility:
+            text += f"（visibilityState={self.visibility}）"
+        return text
 
 
 #: 帧探测的宽限秒数：窗口之外再多等这么久，仍未返回即认为渲染进程冻结
@@ -239,7 +474,12 @@ _FRAME_PROBE_JS: Final[str] = """
       }
       await new Promise((resolve) => setTimeout(resolve, windowMs));
       running = false;
-      return { frames, error: null };
+      return {
+        frames,
+        error: null,
+        visibility:
+          typeof document === "undefined" ? null : document.visibilityState || null,
+      };
     }
 """
 
@@ -280,6 +520,7 @@ async def probe_frame_progress(
 
     frames = 0
     error = None
+    visibility = None
     if isinstance(raw, dict):
         try:
             frames = int(raw.get("frames") or 0)
@@ -287,7 +528,14 @@ async def probe_frame_progress(
             frames = 0
         raw_error = raw.get("error")
         error = str(raw_error) if raw_error else None
-    return FrameProgress(frames=frames, window_ms=max(0.0, window_ms), error=error)
+        raw_visibility = raw.get("visibility")
+        visibility = str(raw_visibility) if raw_visibility else None
+    return FrameProgress(
+        frames=frames,
+        window_ms=max(0.0, window_ms),
+        error=error,
+        visibility=visibility,
+    )
 
 
 def page_url(page: "Page", default: str = "") -> str:
@@ -308,6 +556,8 @@ def _describe(page: "Page | None") -> str:
 
 __all__ = [
     "FrameProgress",
+    "PageVisibility",
+    "VisibilityRecovery",
     "attach_crash_watcher",
     "is_crash_error",
     "is_crashed",
@@ -315,5 +565,7 @@ __all__ = [
     "mark_crashed",
     "page_url",
     "probe_frame_progress",
+    "probe_page_visibility",
     "recover_page",
+    "restore_page_visibility",
 ]

@@ -123,6 +123,9 @@ def _build_scope(items_count: int = 4) -> Scope:
         "action_forward": "",
         # GATE 条件 comment_mode == 'llm'：动作 input_vars 的默认值（工作流 variables 里显式传 llm）
         "comment_mode": "llm",
+        # 验证码通知动作的推送渠道（动作里用工作流变量注入，未赋值 = 跳过外部推送）
+        "captcha_pushme_key": "",
+        "captcha_pushme_url": "",
     }
     return Scope(variables)
 

@@ -710,6 +710,55 @@ class TestWaitForResponseAction:
         assert "reason=" in joined, joined
 
     @pytest.mark.asyncio(loop_scope="session")
+    async def test_retry_refused_when_request_already_sent(self):
+        """请求已发出但响应丢失：禁止再次点击，避免评论 / 转发重复提交"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.unroute_all()
+
+        async def _abort(route: Route) -> None:
+            await route.abort("failed")
+
+        await self.page.route("**/api/ping", _abort)
+        await self.page.set_content(
+            """
+            <button id="go">发布</button>
+            <script>
+              window.__clicks = 0;
+              document.getElementById('go').addEventListener('click', () => {
+                window.__clicks += 1;
+                fetch('https://mock.local/api/ping', {method: 'POST'});
+              });
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                trigger_retries=1,
+                trigger_retry_interval=50,
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert "request_sent_no_response" in (result.error or "")
+        assert await self.page.evaluate("window.__clicks") == 1, "不得重复点击"
+        joined = "\n".join(result.logs)
+        assert "拒绝重试以避免重复提交" in joined, joined
+
+    @pytest.mark.asyncio(loop_scope="session")
     async def test_response_business_code_is_recorded(self):
         """收到响应但业务 code != 0：记录 code / message，动作本身仍视为命中响应"""
         from app.services.execution.actions.wait_for_response import (

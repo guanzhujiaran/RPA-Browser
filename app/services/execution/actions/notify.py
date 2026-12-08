@@ -6,7 +6,8 @@
 - 两个通道与工作流运行通知同一套语义：
   1. 站内系统通知 ``publish_notify``（be-message ``msg_notify``，无需用户配置，
      只受用户「接收系统通知」开关约束）；
-  2. 外部推送 ``push_msg.send``（读用户全局 ``NotificationConfig``，
+  2. 外部推送 ``push_msg.send``（优先动作自带 ``push_config``，其次用户
+     ``NotificationConfig``，都没有时回落部署级 ``MESSAGE_CONFIG``；
      ``push_enabled`` / 免打扰由 be-message 投递侧统一拦截）；
 - **弱依赖**：任一通道异常只记 warning，动作仍返回成功，绝不断工作流；
 - **去重**：进程内按 ``(mid, dedupe_key)`` 记忆投递记录，默认按服务时区自然日去重，
@@ -154,8 +155,10 @@ class NotifyAction(BaseAction[NotifyParams]):
         push_sent = False
 
         # ── 通道一：外部推送 ──
-        # 动作可通过 push_config 自带渠道配置（不读用户 NotificationConfig）；
-        # 未提供时才回落用户配置，都没有则跳过。
+        # 配置优先级：动作自带 push_config（显式指定） > per-user NotificationConfig
+        #              > 全局 MESSAGE_CONFIG（兜底） > 跳过。
+        # 动作显式给了 push_config 但渠道为空（工作流变量未赋值）时**不回落**：
+        # 那代表调用方明确要求「不推送」，避免半配置把消息发到错误渠道。
         if p.channel in ("both", "push"):
             try:
                 config = p.push_config
@@ -166,7 +169,7 @@ class NotifyAction(BaseAction[NotifyParams]):
                         )
                     else:
                         # 动作 JSON 里 push_config 用的是工作流变量；未赋值时
-                        # 视为未配置，不回落用户配置，也不发送空渠道消息。
+                        # 视为未配置，不回落用户 / 全局配置，也不发送空渠道消息。
                         logger.info(
                             f"[NotifyAction] 动作自带推送配置为空"
                             f"（工作流未赋值），跳过外部推送: mid={mid}"
@@ -177,6 +180,16 @@ class NotifyAction(BaseAction[NotifyParams]):
                         config = await BrowserService(
                             int(mid)
                         ).get_notification_config(session)
+                    if config is None:
+                        # 生产库 notificationconfig 可能整表为空（用户从未配置），
+                        # 此时用部署级的全局推送渠道兜底，保证告警能发出去。
+                        global_config = settings.message_config
+                        if _has_push_channel(global_config):
+                            config = global_config
+                            logger.info(
+                                f"[NotifyAction] 无 per-user 通知配置，"
+                                f"回落全局 MESSAGE_CONFIG: mid={mid}"
+                            )
                 if config:
                     await push_msg.send(
                         title=title,

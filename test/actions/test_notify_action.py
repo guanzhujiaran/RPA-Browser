@@ -121,9 +121,8 @@ async def test_once_per_day_false_dedupes_in_process(channels):
     assert channels.publish.await_count == 1
 
 
-@pytest.mark.asyncio
-async def test_missing_user_config_skips_push_keeps_inbox(monkeypatch):
-    """没有 per-user 推送配置：不回落全局，跳过外部推送，站内通知照常"""
+def _patch_user_config(monkeypatch, conf):
+    """把 per-user 配置查询替换成固定返回值。"""
     publish = AsyncMock(return_value=True)
     push = AsyncMock(return_value=None)
     monkeypatch.setattr(notify_mod, "publish_notify", publish)
@@ -134,17 +133,75 @@ async def test_missing_user_config_skips_push_keeps_inbox(monkeypatch):
             self.mid = mid
 
         async def get_notification_config(self, session):
-            return None
+            return conf
 
     monkeypatch.setattr(notify_mod, "BrowserService", _BrowserSvc)
+    return publish, push
+
+
+@pytest.mark.asyncio
+async def test_missing_user_config_falls_back_to_global(monkeypatch):
+    """没有 per-user 推送配置：回落全局 MESSAGE_CONFIG，站内通知照常"""
+    from bili_common.models.push import PushChannelConfig
+
+    global_conf = PushChannelConfig(
+        pushme_key="global-key", pushme_url="https://push.example"
+    )
+    monkeypatch.setattr(notify_mod.settings, "message_config", global_conf)
+    publish, push = _patch_user_config(monkeypatch, None)
 
     result = await run_notify(
         NotifyParams(title="无推送配置", content="x", dedupe_key="no_push_conf")
     )
 
     assert result.success
+    assert result.data.push_sent is True
+    assert result.data.inbox_sent is True
+    assert publish.await_count == 1
+    assert push.await_count == 1
+    assert push.await_args.kwargs["conf"] is global_conf
+
+
+@pytest.mark.asyncio
+async def test_user_config_takes_priority_over_global(monkeypatch):
+    """per-user 配置存在时优先使用它，不被全局 MESSAGE_CONFIG 覆盖"""
+    from bili_common.models.push import PushChannelConfig
+
+    monkeypatch.setattr(
+        notify_mod.settings,
+        "message_config",
+        PushChannelConfig(pushme_key="global-key"),
+    )
+    user_conf = _FakeConfig()
+    _, push = _patch_user_config(monkeypatch, user_conf)
+
+    result = await run_notify(
+        NotifyParams(title="用户配置优先", content="x", dedupe_key="user_conf_priority")
+    )
+
+    assert result.success
+    assert result.data.push_sent is True
+    assert push.await_args.kwargs["conf"] is user_conf
+
+
+@pytest.mark.asyncio
+async def test_missing_all_configs_skips_push_keeps_inbox(monkeypatch):
+    """per-user 与全局都没有可用渠道：只发站内通知，动作仍成功"""
+    from bili_common.models.push import PushChannelConfig
+
+    monkeypatch.setattr(
+        notify_mod.settings, "message_config", PushChannelConfig()
+    )
+    publish, push = _patch_user_config(monkeypatch, None)
+
+    result = await run_notify(
+        NotifyParams(title="全局也没配", content="x", dedupe_key="no_any_conf")
+    )
+
+    assert result.success
     assert result.data.push_sent is False
     assert result.data.inbox_sent is True
+    assert publish.await_count == 1
     assert push.await_count == 0
 
 

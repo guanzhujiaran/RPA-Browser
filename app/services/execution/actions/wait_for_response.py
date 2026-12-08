@@ -29,7 +29,10 @@ from app.models.execution.enums import (
     LocatorPickEnum,
     UrlPatternTypeEnum,
 )
-from app.services.RPA_browser.session.page_health import probe_frame_progress
+from app.services.RPA_browser.session.page_health import (
+    probe_frame_progress,
+    restore_page_visibility,
+)
 from app.services.execution.actions.base import (
     ActionResult,
     BaseAction,
@@ -71,9 +74,6 @@ _BODY_READ_TIMEOUT_SECONDS: float = 5.0
 
 #: 验证码探测单次上限（秒）：只读 is_visible，页面冻结时自己收口
 _CAPTCHA_PROBE_TIMEOUT_SECONDS: float = 2.0
-
-#: 触发点击未产帧时激活窗口的上限（秒）：bring_to_front 本身也可能挂死
-_BRING_TO_FRONT_TIMEOUT_SECONDS: float = 2.0
 
 #: 请求观测单条 URL / 失败原因的字符上限（写进动作日志，必须有界）
 _TRACE_URL_CHARS = 300
@@ -623,29 +623,19 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
         trigger_desc: str,
         diag_logs: list[str],
     ) -> ClickGuardOutcome | None:
-        """帧探测判「未产帧」时的兜底：激活窗口 → 复探 → 仍冻结则 force 点击一次。
+        """帧探测判「未产帧」时的兜底：恢复页面可见性 → 复探 → 仍冻结则 force 点击一次。
 
         Xvfb 有头 Chrome 在窗口被遮挡 / 退到后台时 rAF 会短暂停住，但页面本身
-        往往仍可交互；直接判失败会把本该发出去的评论丢掉。激活后再探测一次：
-        恢复产帧按正常点击重试，仍为 0 帧才用 ``force``（跳过 actionability，
-        不依赖 rAF）。兜底只执行一次，失败仍由调用方按原错误收口。
+        往往仍可交互；直接判失败会把本该发出去的评论丢掉。恢复（bring_to_front /
+        focus emulation / lifecycle active）后再探测一次：恢复产帧按正常点击重试，
+        仍为 0 帧才用 ``force``（跳过 actionability，不依赖 rAF）。兜底只执行一次，
+        失败仍由调用方按原错误收口。
         """
         page = self.page
-        activate = getattr(page, "bring_to_front", None)
-        if activate is not None:
-            try:
-                task = asyncio.ensure_future(activate())
-                if not await wait_bounded(task, _BRING_TO_FRONT_TIMEOUT_SECONDS):
-                    logger.warning(
-                        "[WaitForResponseAction] bring_to_front 超时，直接复探: "
-                        f"{trigger_desc}"
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 激活失败不改变兜底流程
-                logger.warning(
-                    f"[WaitForResponseAction] bring_to_front 失败（继续复探）: {exc}"
-                )
+        # 与 ClickGuard 同一套恢复口径：先拉前台，再开焦点模拟 / 唤醒文档生命周期。
+        # 三步都只解决「窗口/文档不可见」，不含任何站点判断。
+        recovery = await restore_page_visibility(page)
+        _record_diagnostic(diag_logs, f"帧停顿兜底恢复: {recovery.describe()}")
 
         invalidate_frame_state(page)
         progress = await probe_frame_progress(
@@ -721,9 +711,10 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
         # 区分「点击触发失败」与「响应等不到」：两者都长成超时，
         # 但排障方向完全不同（元素不可点 vs 请求没回来），必须给出不同错误信息。
         #
-        # 重试口径：只有「点击已完成、但等不到响应」才重试（说明请求没发出去），
+        # 重试口径：只有「点击已完成、但没观测到匹配请求」才重试（说明请求没发出去），
         # 点击本身失败（元素不存在 / 不可见 / 不可点 / 未产帧）不重试——重试也只会
-        # 再次失败，而且每多一次就是几十秒空转。重试次数硬上限 1 次。
+        # 再次失败，而且每多一次就是几十秒空转。已观测到请求时也禁止重试：那说明
+        # 点击已生效，再点一次会重复提交（评论 / 转发都不能重发）。重试次数硬上限 1 次。
         max_attempts = (
             min(params.trigger_retries, _MAX_TRIGGER_RETRIES) + 1
             if trigger is not None
@@ -1042,11 +1033,20 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                             f"trigger={trigger_desc}"
                         ),
                     )
-                if attempt < max_attempts:
+                # 防重复提交：只要已经观测到匹配请求，就说明点击**已经生效**，
+                # 只是响应没回来（页面冻结 / 网络慢）。此时再点一次会重复发评论 /
+                # 重复转发，宁可判失败交给 on_error，也不能重试。
+                if attempt < max_attempts and trace.sent:
+                    _record_diagnostic(
+                        diag_logs,
+                        f"已观测到匹配请求但未收到响应（{trace.classification}），"
+                        f"拒绝重试以避免重复提交: pattern={params.url_pattern} "
+                        f"trigger={trigger_desc}",
+                    )
+                elif attempt < max_attempts:
                     logger.warning(
                         f"[WaitForResponseAction] 第 {attempt}/{max_attempts} 次点击后未等到响应"
-                        f"（{trace.classification}，request_sent="
-                        f"{'true' if trace.sent else 'false'}），"
+                        f"（{trace.classification}，request_sent=false），"
                         f"{params.trigger_retry_interval}ms 后重试: pattern={params.url_pattern} "
                         f"trigger={trigger_desc}"
                     )
