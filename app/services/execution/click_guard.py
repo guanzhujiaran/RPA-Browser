@@ -1122,6 +1122,42 @@ def _fallback_needed(dispatch: ClickDispatchProbe | None) -> bool:
     return delta.target_click == 0
 
 
+#: 点击前预滚动的最大预算（毫秒）。
+#:
+#: 为什么需要它：botright 的 ``Locator.click`` 实现顺序是
+#: ``bounding_box() -> scroll_into_view_if_needed() -> mouse.click(旧坐标)``。
+#: 元素原本在视口外时，滚动后仍按**滚动前**的坐标派发鼠标事件，轨迹命中不到目标，
+#: 表现就是「点击了但页面毫无反应 / 发布一直不成功」。这里先滚动一次再进入
+#: 稳定框与命中诊断，后续 botright 内部那次 scroll 变成 no-op，坐标才是最终视口坐标。
+_SCROLL_INTO_VIEW_MAX_MS: float = 10000.0
+
+
+async def _scroll_into_view_before_click(
+    locator: Locator, timeout_ms: float
+) -> None:
+    """在计算点击坐标之前把目标滚进视口；失败只降级为日志（不改变点击语义）。"""
+    budget_ms = max(
+        2000.0,
+        min(
+            float(timeout_ms or 0) or _SCROLL_INTO_VIEW_MAX_MS,
+            _SCROLL_INTO_VIEW_MAX_MS,
+        ),
+    )
+    try:
+        task = asyncio.ensure_future(
+            locator.scroll_into_view_if_needed(timeout=budget_ms)
+        )
+        if not await wait_bounded(task, budget_ms / 1000.0 + 1.0):
+            logger.warning("[ClickGuard] 点击前滚动进视口超时，按当前位置继续")
+            return
+        await task
+        logger.debug("[ClickGuard] 点击前已滚动目标进视口")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 滚动失败仍交给原点击路径报错
+        logger.warning(f"[ClickGuard] 点击前滚动进视口失败（继续尝试点击）: {exc}")
+
+
 async def guarded_click(
     page,
     locator: Locator,
@@ -1176,6 +1212,11 @@ async def guarded_click(
                     frame_progress=progress,
                 )
             frame_stall_force = True
+
+    # 预滚动：必须在读稳定框 / 命中点 / 让 botright 计算鼠标轨迹之前完成。
+    # trial 只做检查，不改变页面滚动位置。
+    if not options.trial:
+        await _scroll_into_view_before_click(locator, config.timeout_ms)
 
     # 稳定框：布局还在漂移时点下去，mousedown / mouseup 会落到不同元素上，
     # 浏览器压根不会合成 click。trial 只做检查，不额外等待；确认未产帧时也不探测

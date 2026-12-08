@@ -11,6 +11,7 @@ from app.services.RPA_browser.session.page_registry import (
     PageRegistry,
     PageRegistryError,
 )
+from app.services.RPA_browser.session.page_health import mark_crashed
 
 KEY = (100, 200)
 
@@ -226,3 +227,142 @@ async def test_manual_close_of_referenced_page_is_detected(
     assert registry.is_referenced(KEY, page) is True
     # 未被登记的页反查不到
     assert registry.find_alias(KEY, opener) == "main"
+
+
+# ── 页面替换事件（WebRTC 帧源重绑依赖） ──
+
+
+async def test_replace_page_notifies_listener(
+    registry: PageRegistry, opener: FakePage
+) -> None:
+    """动作层重建页面后 replace_page 必须广播 old → new。"""
+    registry.bind_main(KEY, opener)
+    events: list[tuple] = []
+    registry.add_replace_listener(lambda key, old, new: events.append((key, old, new)))
+    new = await opener.context.new_page()
+
+    assert registry.replace_page(opener, new) == 1
+    assert events == [(KEY, opener, new)]
+
+
+async def test_peek_keeps_crashed_entry(
+    registry: PageRegistry, opener: FakePage
+) -> None:
+    """peek 只读窥视：崩溃登记必须保留，否则 replace_page 广播不了 old → new。"""
+    registry.bind_main(KEY, opener)
+    mark_crashed(opener)
+
+    assert registry.peek(KEY, DEFAULT_PAGE_ALIAS) is opener
+    # get 会顺手清理崩溃登记（用于「取可用页」的调用方）
+    assert registry.get(KEY, DEFAULT_PAGE_ALIAS) is None
+    assert registry.peek(KEY, DEFAULT_PAGE_ALIAS) is None
+
+
+async def test_resolve_fallback_notifies_listener(
+    registry: PageRegistry, opener: FakePage
+) -> None:
+    """登记页崩溃、回退到调用方页面时也要广播（否则帧源永远绑在死页上）。"""
+    registry.bind_main(KEY, opener)
+    events: list[tuple] = []
+    registry.add_replace_listener(lambda key, old, new: events.append((key, old, new)))
+    mark_crashed(opener)
+    fallback = await opener.context.new_page()
+
+    resolved = await registry.resolve(KEY, DEFAULT_PAGE_ALIAS, fallback=fallback)
+
+    assert resolved is fallback
+    assert events == [(KEY, opener, fallback)]
+
+
+async def test_resolve_rebuild_restores_url_and_notifies(
+    registry: PageRegistry, opener: FakePage
+) -> None:
+    """页面崩溃且无 fallback：重建页面、恢复原 URL，并广播替换事件。"""
+    opener.url = "https://example.com/dynamic/123"
+    registry.bind_main(KEY, opener)
+    events: list[tuple] = []
+    registry.add_replace_listener(lambda key, old, new: events.append((key, old, new)))
+    mark_crashed(opener)
+
+    resolved = await registry.resolve(KEY, DEFAULT_PAGE_ALIAS)
+
+    assert resolved is not None and resolved is not opener
+    assert resolved.url == "https://example.com/dynamic/123"
+    assert events == [(KEY, opener, resolved)]
+
+
+async def test_resolve_is_serialized_for_same_session(
+    registry: PageRegistry, opener: FakePage
+) -> None:
+    """并发自愈只允许建一个新页（动作 / 引擎 / WebRTC 看门狗会同时触发）。"""
+    registry.bind_main(KEY, opener)
+    mark_crashed(opener)
+
+    first, second = await asyncio.gather(
+        registry.resolve(KEY, DEFAULT_PAGE_ALIAS),
+        registry.resolve(KEY, DEFAULT_PAGE_ALIAS),
+    )
+
+    assert first is second
+    assert len(opener.context.pages) == 1  # 旧页已关闭，只剩重建页
+
+
+def test_engine_crash_retry_respects_safety_flag() -> None:
+    """动作声明 crash_retry_safe=False 时（点击已派发），引擎不得重试。"""
+    from app.services.execution.actions.base import ActionResult
+    from app.services.execution.engine import ExecutionEngine
+
+    safe = ActionResult(success=False, error="Target crashed")
+    unsafe = ActionResult(
+        success=False,
+        error="Target crashed",
+        error_details={"crash_retry_safe": False},
+    )
+
+    assert ExecutionEngine._crash_retry_allowed(safe) is True
+    assert ExecutionEngine._crash_retry_allowed(unsafe) is False
+
+
+async def test_retry_after_page_crash_retries_once_and_restores_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """崩溃重建重试只执行一次，并把崩溃前 URL 交给 recover_page 恢复。"""
+    from app.services.execution import engine as engine_module
+    from app.services.execution.actions.base import ActionResult
+    from app.services.execution.engine import ExecutionEngine
+
+    old_page = FakePage(FakeContext())
+    old_page.url = "https://example.com/dynamic/9"
+    new_page = FakePage(FakeContext())
+    captured: dict = {}
+
+    async def fake_recover(page, *, restore_url=None):
+        captured["page"] = page
+        captured["restore_url"] = restore_url
+        return new_page
+
+    class FakeAction:
+        page = old_page
+        calls = 0
+
+        async def execute(self):
+            self.calls += 1
+            return ActionResult(success=True)
+
+    monkeypatch.setattr(engine_module, "recover_page", fake_recover)
+    monkeypatch.setattr(engine_module.page_registry, "replace_page", lambda old, new: 1)
+
+    action = FakeAction()
+    result = await ExecutionEngine()._retry_after_page_crash(
+        action,
+        registry_key=None,
+        page_alias=DEFAULT_PAGE_ALIAS,
+        owner_run_id="",
+        current_page=old_page,
+        action_id="wait_for_response",
+    )
+
+    assert result is not None and result.success
+    assert action.calls == 1, "重建后只允许重试一次"
+    assert action.page is new_page
+    assert captured["restore_url"] == "https://example.com/dynamic/9"

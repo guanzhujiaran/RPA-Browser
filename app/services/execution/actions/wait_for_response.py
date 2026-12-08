@@ -32,6 +32,9 @@ from app.models.execution.enums import (
     UrlPatternTypeEnum,
 )
 from app.services.RPA_browser.session.page_health import (
+    is_crash_error,
+    is_crashed,
+    is_usable,
     probe_frame_progress,
     restore_page_visibility,
 )
@@ -173,6 +176,9 @@ _EVIDENCE_SCREENSHOT_TIMEOUT_SECONDS: float = 5.0
 
 #: 失败取证：读取 document.activeElement 的上限（秒）
 _EVIDENCE_EVALUATE_TIMEOUT_SECONDS: float = 2.0
+
+#: 失败取证：读取「URL 命中 matcher 的响应」正文以提取业务码的上限（秒）
+_EVIDENCE_RESPONSE_BODY_TIMEOUT_SECONDS: float = 2.0
 
 #: 失败取证：console / pageerror 单条文本上限
 _EVIDENCE_TEXT_CHARS = 300
@@ -445,10 +451,15 @@ class _RequestTrace:
     responses: list[dict[str, Any]] = field(default_factory=list)
     all_requests: list[dict[str, Any]] = field(default_factory=list)
     all_failures: list[dict[str, Any]] = field(default_factory=list)
+    #: 全量响应（有界）：失败取证里回答「点击后服务端到底回了什么状态码」
+    all_responses: list[dict[str, Any]] = field(default_factory=list)
+    #: URL 命中 matcher 的响应对象（读取业务码用；与 method 过滤无关）
+    matched_url_responses: list[tuple[str, str, int, Any]] = field(default_factory=list)
     console: list[dict[str, Any]] = field(default_factory=list)
     page_errors: list[str] = field(default_factory=list)
     all_requests_dropped: int = 0
     all_failures_dropped: int = 0
+    all_responses_dropped: int = 0
     console_dropped: int = 0
     page_errors_dropped: int = 0
 
@@ -510,6 +521,28 @@ class _RequestTrace:
             }
         )
 
+    def add_all_response(
+        self,
+        *,
+        method: str,
+        url: str,
+        status: int,
+        matched: bool,
+        max_items: int,
+    ) -> None:
+        """记录全量响应状态码（有界；供失败取证直接检索风控 / 网关拦截）。"""
+        if len(self.all_responses) >= max_items:
+            self.all_responses_dropped += 1
+            return
+        self.all_responses.append(
+            {
+                "method": method,
+                "url": _clip_trace(url, _TRACE_URL_CHARS),
+                "status": status,
+                "matched": matched,
+            }
+        )
+
     def add_console(self, *, message_type: str, text: str, max_items: int) -> None:
         """记录 console 消息（有界）。"""
         if len(self.console) >= max_items:
@@ -534,7 +567,7 @@ class _RequestTrace:
         lines = [
             f"请求观测: request_sent={'true' if self.sent else 'false'} "
             f"匹配请求={len(self.requests)} requestfailed={len(self.failures)} "
-            f"匹配响应={len(self.responses)}"
+            f"匹配响应={len(self.responses)} 分类={self.classification}"
         ]
         for item in self.requests[:_TRACE_MAX_LINES]:
             lines.append(
@@ -587,6 +620,18 @@ class _RequestTrace:
                 )
             if self.all_failures_dropped:
                 lines.append(f"  其余 {self.all_failures_dropped} 条请求失败已省略")
+        lines.append(
+            f"失败取证-全量响应: 共 "
+            f"{len(self.all_responses) + self.all_responses_dropped} 条"
+        )
+        for item in self.all_responses[:max_items]:
+            marker = "匹配" if item["matched"] else "非匹配"
+            lines.append(
+                f"  响应[{marker}]: {item['method']} {item['url']} "
+                f"status={item['status']}"
+            )
+        if self.all_responses_dropped:
+            lines.append(f"  其余 {self.all_responses_dropped} 条响应已省略")
         lines.append(
             f"失败取证-console: 共 {len(self.console) + self.console_dropped} 条"
         )
@@ -686,18 +731,33 @@ def _attach_request_trace(
     def on_response(response) -> None:
         try:
             request = response.request
-            if not matcher.fullmatch(response.url):
-                return
+            url = response.url
             method = str(request.method).upper()
-            if expected_method is not None and method != expected_method:
-                return
             status = int(response.status)
+            url_matched = bool(matcher.fullmatch(url))
+            matched = url_matched and (
+                expected_method is None or method == expected_method
+            )
         except Exception:  # noqa: BLE001 - 纯诊断
+            return
+        if trace_all:
+            trace.add_all_response(
+                method=method,
+                url=url,
+                status=status,
+                matched=matched,
+                max_items=max_items,
+            )
+            # URL 命中但 method 不匹配的响应也保留：业务码读取要能覆盖
+            # 「请求已发出、但响应方法/预检与预期不一致」这种形态。
+            if url_matched and len(trace.matched_url_responses) < _TRACE_MAX_LINES:
+                trace.matched_url_responses.append((method, url, status, response))
+        if not matched:
             return
         trace.responses.append(
             {
                 "method": method,
-                "url": _clip_trace(response.url, _TRACE_URL_CHARS),
+                "url": _clip_trace(url, _TRACE_URL_CHARS),
                 "status": status,
             }
         )
@@ -1022,10 +1082,45 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             diag_logs.extend(
                 trace.describe_evidence_lines(int(params.evidence_max_items))
             )
+            diag_logs.extend(await self._response_business_code_lines(trace))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 取证失败不能改变原失败结果
             diag_logs.append(f"失败取证: <采集异常: {_clip_trace(exc, 160)}>")
+
+    async def _response_business_code_lines(self, trace: _RequestTrace) -> list[str]:
+        """读取 URL 命中 matcher 的响应业务码（失败取证用，全部有界）。
+
+        只读 ``code`` / ``message`` 两个通用字段，不做任何站点判断：风控拦截
+        常以 HTTP 200 + 业务码返回，只看状态码会漏掉这类证据。
+        """
+        if not trace.matched_url_responses:
+            return []
+        lines = [f"失败取证-匹配URL响应: 共 {len(trace.matched_url_responses)} 条"]
+        for method, url, status, response in trace.matched_url_responses:
+            prefix = (
+                f"失败取证-匹配URL响应: {method} "
+                f"{_clip_trace(url, _TRACE_URL_CHARS)} status={status}"
+            )
+            text = ""
+            try:
+                task = asyncio.ensure_future(response.text())
+                if await wait_bounded(task, _EVIDENCE_RESPONSE_BODY_TIMEOUT_SECONDS):
+                    text = await task or ""
+                else:
+                    lines.append(f"{prefix} code=<正文读取超时>")
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 正文不可读只降级
+                lines.append(f"{prefix} code=<正文读取失败: {_clip_trace(exc, 120)}>")
+                continue
+            code, message = _extract_business_code(text[:_MAX_BODY_CHARS])
+            if code is None:
+                lines.append(f"{prefix} code=<非JSON或缺少code>")
+            else:
+                lines.append(f"{prefix} code={code} message={message!r}")
+        return lines
 
     async def _execute(self) -> ActionResult[WaitForResponseResult]:
         start_time = time.time()
@@ -1053,6 +1148,13 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             )
 
         expected_method = str(params.method).upper() if params.method is not None else None
+
+        # 页面在「引擎解析完成」到「动作开始执行」之间崩溃：保留崩溃特征向上抛，
+        # 由引擎统一重建页面并重试一次（比在这里各写一套重建逻辑更可控）。
+        if not is_usable(self.page):
+            raise RuntimeError(
+                "Page crashed (Target crashed): 页面在执行前已不可用"
+            )
 
         def _matches(response) -> bool:
             """响应是否命中：URL 整条匹配 + 可选方法过滤（先命中先返回）。"""
@@ -1121,12 +1223,16 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             logs: list[str] | None = None,
             *,
             request_not_sent: bool = False,
+            crash_retry_safe: bool | None = None,
         ) -> ActionResult[WaitForResponseResult]:
             """失败出口统一带上已采集的诊断日志，并更新连续失败计数。
 
             默认按「非 request_not_sent」处理（清零连续计数）；确实属于
             「点击完成但没发出匹配请求」时显式传 True，累加并在错误里带出次数 /
             熔断标记，便于直接检索。
+
+            ``crash_retry_safe=False`` 表示「页面确实崩溃了，但点击已派发、
+            请求可能已提交」：引擎会重建页面，但**不得**重试该动作。
             """
             streak, opened = self._record_failure_outcome(
                 params, request_not_sent=request_not_sent
@@ -1138,10 +1244,19 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     f"{error}；{REQUEST_CIRCUIT_OPEN_MARKER}=true"
                     f"（阈值={params.failure_streak_threshold}，后续调用将直接熔断）"
                 )
-            return self._fail(start_time, error=error, logs=[*(logs or []), *diag_logs])
+            result = self._fail(start_time, error=error, logs=[*(logs or []), *diag_logs])
+            if crash_retry_safe is not None:
+                result.error_details = {
+                    "page_crashed": True,
+                    "crash_retry_safe": crash_retry_safe,
+                }
+            return result
 
         for attempt in range(1, max_attempts + 1):
             trigger_done = False
+            # 是否已进入点击派发阶段：点击期间崩溃时无法确认请求是否已提交，
+            # 同样按「不可重试」处理（宁可少恢复一次，也不能重复评论 / 转发）。
+            click_attempted = False
             # 成功路径也要把「点击前编辑器模型 / 验证码探测」写进 ActionResult.logs：
             # 发布步骤本身可能成功，但用户仍需要看到点击前的模型值，才能解释
             # 「为什么这次能发出去」或「模型是否曾为空」。
@@ -1200,6 +1315,13 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 resolve_task,
                                 resolve_budget_seconds(params.trigger_timeout),
                             ):
+                                if is_crashed(self.page):
+                                    # 页面已崩溃：不要收敛成「元素不可用」，否则引擎
+                                    # 认不出崩溃特征，整轮运行都会耗在死页面上。
+                                    raise RuntimeError(
+                                        "Page crashed (Target crashed): "
+                                        "触发元素解析期间页面崩溃"
+                                    )
                                 logger.warning(
                                     f"[WaitForResponseAction] 触发元素解析超出预算: {trigger_desc}"
                                 )
@@ -1217,6 +1339,10 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                             )
                             _record_diagnostic(diag_logs, before_snapshot.describe())
                         except LocatorNotFoundError as exc:
+                            if is_crash_error(exc) or is_crashed(self.page):
+                                raise RuntimeError(
+                                    f"Page crashed (Target crashed): {exc}"
+                                ) from exc
                             logger.warning(
                                 f"[WaitForResponseAction] 触发元素未命中: {trigger_desc}"
                             )
@@ -1229,6 +1355,10 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 logs=[str(exc)],
                             )
                         except LocatorNotActionableError as exc:
+                            if is_crash_error(exc) or is_crashed(self.page):
+                                raise RuntimeError(
+                                    f"Page crashed (Target crashed): {exc}"
+                                ) from exc
                             logger.warning(
                                 f"[WaitForResponseAction] 触发元素不可操作"
                                 f"（{exc.kind.value}）: {trigger_desc}"
@@ -1304,6 +1434,14 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                     ),
                                 )
 
+                        # 点击前再确认一次页面健康：前面的验证码 / 模型探测会
+                        # 吞掉异常，若页面在这期间崩溃，继续点击只会拿到 unknown。
+                        if is_crashed(self.page):
+                            raise RuntimeError(
+                                "Page crashed (Target crashed): 点击前页面已崩溃"
+                            )
+
+                        click_attempted = True
                         try:
                             outcome = await guarded_click(
                                 self.page,
@@ -1336,6 +1474,9 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 f"[WaitForResponseAction] 触发点击失败: {trigger_desc}"
                             )
                             return _fail_action(error=str(exc), logs=[str(exc)])
+                        # 点击已派发：之后即使页面崩溃也**不得**自动重试
+                        # （请求可能已提交，重试会重复评论 / 转发）。
+                        trigger_done = True
                         for line in outcome.diagnostic_lines():
                             _record_diagnostic(diag_logs, line)
                         after_snapshot = await _collect_element_snapshot(
@@ -1379,10 +1520,39 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     wait_task = asyncio.ensure_future(event.value)
                     wait_budget = max(0.5, params.timeout / 1000.0 + 2.0)
                     if not await wait_bounded(wait_task, wait_budget):
+                        if is_crashed(self.page):
+                            # 等待期间页面崩溃：请求是否已提交无法确认。
+                            # 点击前崩溃交给引擎重建重试；点击后崩溃只重建不重试。
+                            if not trigger_done:
+                                raise RuntimeError(
+                                    "Page crashed (Target crashed): 等待响应期间页面崩溃"
+                                )
+                            await self._append_failure_evidence(
+                                params, trace, trigger_desc, diag_logs
+                            )
+                            return _fail_action(
+                                error=(
+                                    f"等待响应失败（page_crashed / "
+                                    f"{trace.classification}：等待期间页面崩溃，"
+                                    f"无法确认请求是否已提交，"
+                                    f"已禁止重试以防重复提交）: "
+                                    f"pattern={params.url_pattern} "
+                                    f"method={expected_method or 'ANY'} "
+                                    f"trigger={trigger_desc}"
+                                ),
+                                logs=["等待期间页面已崩溃（renderer 丢失）"],
+                                request_not_sent=not trace.sent,
+                                crash_retry_safe=False,
+                            )
                         for line in trace.describe_lines():
                             _record_diagnostic(diag_logs, line)
                         await self._append_failure_evidence(
                             params, trace, trigger_desc, diag_logs
+                        )
+                        hint = (
+                            "请求已发出但无响应，疑似服务端/风控延迟，已禁止重试以防重复提交"
+                            if trace.sent
+                            else "点击后未观测到匹配请求（点击被吞 / 前端拦截 / 页面冻结）"
                         )
                         logger.warning(
                             f"[WaitForResponseAction] 等待响应无响应，已弃管: "
@@ -1392,8 +1562,8 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                         return _fail_action(
                             error=(
                                 f"等待响应超时（{trace.classification}，"
-                                f"{params.timeout}ms + 宽限内无匹配响应，"
-                                f"页面/网络疑似冻结）: pattern={params.url_pattern} "
+                                f"{params.timeout}ms + 宽限内无匹配响应，{hint}）: "
+                                f"pattern={params.url_pattern} "
                                 f"method={expected_method or 'ANY'} trigger={trigger_desc}"
                             ),
                             logs=[f"等待响应超过 {wait_budget:.1f}s 预算，已放弃等待"],
@@ -1408,6 +1578,35 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                         event._cancel()
                 break
             except PlaywrightTimeoutError as exc:
+                # 超时也可能是「页面已崩溃」的伪装（崩溃标记由 crash 事件异步置位，
+                # 异常文本不一定带 Target crashed）：先按崩溃处理，避免误报 unknown。
+                if is_crash_error(exc) or is_crashed(self.page):
+                    for line in trace.describe_lines():
+                        _record_diagnostic(diag_logs, line)
+                    if not trigger_done and not click_attempted:
+                        logger.warning(
+                            f"[WaitForResponseAction] 触发前页面崩溃，"
+                            f"交给引擎重建后重试一次: {trigger_desc}"
+                        )
+                        raise RuntimeError(
+                            f"Page crashed (Target crashed): {exc}"
+                        ) from exc
+                    await self._append_failure_evidence(
+                        params, trace, trigger_desc, diag_logs
+                    )
+                    return _fail_action(
+                        error=(
+                            f"等待响应失败（page_crashed / {trace.classification}："
+                            f"点击阶段页面崩溃，无法确认请求是否已提交，"
+                            f"已禁止重试以防重复提交）: "
+                            f"pattern={params.url_pattern} "
+                            f"method={expected_method or 'ANY'} trigger={trigger_desc}; "
+                            f"{_clip_trace(exc, 300)}"
+                        ),
+                        logs=[str(exc)],
+                        request_not_sent=not trace.sent,
+                        crash_retry_safe=False,
+                    )
                 if trigger is not None and not trigger_done:
                     kind = classify_element_failure(str(exc))
                     logger.warning(
@@ -1484,7 +1683,8 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     error=(
                         f"等待响应超时（{trace.classification}，"
                         f"{params.timeout}ms 内没有匹配的响应，"
-                        f"已点击 {attempt} 次）: "
+                        f"已点击 {attempt} 次，"
+                        f"{'请求已发出但无响应，疑似服务端/风控延迟，已禁止重试以防重复提交' if trace.sent else '点击后未观测到匹配请求'}）: "
                         f"pattern={params.url_pattern} method={expected_method or 'ANY'} "
                         f"trigger={trigger_desc}"
                     ),
@@ -1492,6 +1692,35 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     request_not_sent=not trace.sent,
                 )
             except PlaywrightError as exc:
+                if is_crash_error(exc) or is_crashed(self.page):
+                    # 崩溃特征必须原样保留（含原始异常文本），否则引擎识别不到，
+                    # 只会落库成「触发点击失败（unknown）」。
+                    for line in trace.describe_lines():
+                        _record_diagnostic(diag_logs, line)
+                    if not trigger_done and not click_attempted:
+                        logger.warning(
+                            f"[WaitForResponseAction] 触发前页面崩溃，"
+                            f"交给引擎重建后重试一次: {trigger_desc} | {exc}"
+                        )
+                        raise RuntimeError(
+                            f"Page crashed (Target crashed): {exc}"
+                        ) from exc
+                    await self._append_failure_evidence(
+                        params, trace, trigger_desc, diag_logs
+                    )
+                    return _fail_action(
+                        error=(
+                            f"执行失败（page_crashed / {trace.classification}："
+                            f"点击阶段页面崩溃，无法确认请求是否已提交，"
+                            f"已禁止重试以防重复提交）: "
+                            f"pattern={params.url_pattern} "
+                            f"method={expected_method or 'ANY'} trigger={trigger_desc}; "
+                            f"{_clip_trace(exc, 300)}"
+                        ),
+                        logs=[str(exc)],
+                        request_not_sent=not trace.sent,
+                        crash_retry_safe=False,
+                    )
                 # 非超时的元素级失败（detached / 不可见 / 视口外 / 被遮挡 …）：
                 # 过去会一路冒泡到 BaseAction 变成笼统的「执行异常」，on_error 也看不出
                 # 该走哪条降级分支。这里收敛成带明确分类的失败结果。

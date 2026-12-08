@@ -18,6 +18,14 @@ from app.models.core.browser.fingerprint import (
     PlatformEnum,
     BrowserEnum,
     GPU_OVERRIDE_LAST_SUPPORTED_MAJOR,
+    MIN_SCREEN_WIDTH,
+    MAX_SCREEN_WIDTH,
+    MIN_SCREEN_HEIGHT,
+    MAX_SCREEN_HEIGHT,
+    MIN_VIEWPORT_WIDTH,
+    MAX_VIEWPORT_WIDTH,
+    MIN_VIEWPORT_HEIGHT,
+    MAX_VIEWPORT_HEIGHT,
 )
 from app.models.database.browser.info import UserBrowserInfoWithoutPlugin
 from app.utils.http.proxy_utils import (
@@ -100,6 +108,36 @@ class BrowserFingerprintEditableParams(BlankStringToNoneModel):
     proxy_server: str | None = None
     proxy_bypass: str | None = None
     custom_name: str | None = None
+
+    # === 屏幕 / 窗口尺寸 ===
+    # screen 是操作系统报告的屏幕分辨率；viewport 是页面可见区域（window.innerWidth）。
+    # 两者不能随便填：headful 窗口外框固定占 8×131，必须保证
+    # viewport + 外框 <= screen，否则 window.outerWidth/Height 会大于 screen，
+    # 指纹检测一眼就能看穿。service 层会按「视口是上限」自动收敛。
+    patchright_screen_width: int | None = Field(
+        None,
+        ge=MIN_SCREEN_WIDTH,
+        le=MAX_SCREEN_WIDTH,
+        description="屏幕宽度（screen.width），必须能容纳视口 + 浏览器窗口外框",
+    )
+    patchright_screen_height: int | None = Field(
+        None,
+        ge=MIN_SCREEN_HEIGHT,
+        le=MAX_SCREEN_HEIGHT,
+        description="屏幕高度（screen.height），必须能容纳视口 + 浏览器窗口外框",
+    )
+    patchright_viewport_width: int | None = Field(
+        None,
+        ge=MIN_VIEWPORT_WIDTH,
+        le=MAX_VIEWPORT_WIDTH,
+        description="页面视口宽度（window.innerWidth）；超过 screen 可容纳范围时自动收敛",
+    )
+    patchright_viewport_height: int | None = Field(
+        None,
+        ge=MIN_VIEWPORT_HEIGHT,
+        le=MAX_VIEWPORT_HEIGHT,
+        description="页面视口高度（window.innerHeight）；超过 screen 可容纳范围时自动收敛",
+    )
 
     @field_validator("fingerprint_platform", mode="before")
     @classmethod

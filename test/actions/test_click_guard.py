@@ -581,3 +581,67 @@ class TestClickActionGuard:
         assert result.success is True
         assert any(click_guard.FRAME_STALLED_MARKER in line for line in result.logs)
         assert await self.page.evaluate("window.__clicked") == 1
+
+
+class _RecordingLocator:
+    """记录 guarded_click 调用顺序的假 Locator（只覆盖本用例需要的两个方法）。"""
+
+    def __init__(self, calls: list, *, fail_scroll: bool = False):
+        self.calls = calls
+        self.fail_scroll = fail_scroll
+
+    async def scroll_into_view_if_needed(self, timeout=None):
+        self.calls.append(("scroll", timeout))
+        if self.fail_scroll:
+            raise RuntimeError("scroll failed")
+
+    async def click(self, **kwargs):
+        self.calls.append(("click", kwargs))
+
+
+class TestScrollBeforeClick:
+    """botright 的 click 先读 bounding_box 再滚动，视口外元素会按旧坐标点击。
+
+    因此 guarded_click 必须先显式滚动，再进入稳定框 / 命中诊断 / 真实点击。
+    """
+
+    @pytest.mark.asyncio
+    async def test_scroll_happens_before_click(self):
+        calls: list = []
+        locator = _RecordingLocator(calls)
+        config = ClickGuardConfig(
+            stall_policy=FrameStallPolicyEnum.IGNORE,
+            stable_box_interval_ms=0,
+            stable_box_attempts=0,
+        )
+        await guarded_click(None, locator, ClickOptions(), config)
+
+        assert [c[0] for c in calls] == ["scroll", "click"]
+        scroll_timeout = calls[0][1]
+        assert 2000 <= scroll_timeout <= 10000, scroll_timeout
+
+    @pytest.mark.asyncio
+    async def test_trial_does_not_scroll(self):
+        calls: list = []
+        locator = _RecordingLocator(calls)
+        config = ClickGuardConfig(
+            stall_policy=FrameStallPolicyEnum.IGNORE,
+            stable_box_interval_ms=0,
+            stable_box_attempts=0,
+        )
+        await guarded_click(None, locator, ClickOptions(trial=True), config)
+
+        assert [c[0] for c in calls] == ["click"]
+
+    @pytest.mark.asyncio
+    async def test_scroll_failure_does_not_block_click(self):
+        calls: list = []
+        locator = _RecordingLocator(calls, fail_scroll=True)
+        config = ClickGuardConfig(
+            stall_policy=FrameStallPolicyEnum.IGNORE,
+            stable_box_interval_ms=0,
+            stable_box_attempts=0,
+        )
+        await guarded_click(None, locator, ClickOptions(), config)
+
+        assert [c[0] for c in calls] == ["scroll", "click"]

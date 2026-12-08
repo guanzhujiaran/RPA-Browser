@@ -75,6 +75,7 @@ from app.services.RPA_browser.session.page_health import (
     is_crash_error,
     is_usable,
     recover_page,
+    restorable_url,
 )
 from app.services.RPA_browser.session.page_registry import (
     DEFAULT_PAGE_ALIAS,
@@ -513,8 +514,14 @@ class ExecutionEngine:
             result = await action.execute()
 
             # 动作内部把崩溃收敛成了失败结果（wait / navigate 等）：重建页面后重试一次，
-            # 让「一次 renderer 崩溃」不至于中断整轮运行
-            if not result.success and is_crash_error(result.error):
+            # 让「一次 renderer 崩溃」不至于中断整轮运行。
+            # 动作可显式声明 crash_retry_safe=False（如点击已派发、请求可能已提交），
+            # 此时重建页面但**不重试**，避免评论 / 转发重复提交。
+            if (
+                not result.success
+                and is_crash_error(result.error)
+                and self._crash_retry_allowed(result)
+            ):
                 retried = await self._retry_after_page_crash(
                     action,
                     registry_key=registry_key,
@@ -564,6 +571,16 @@ class ExecutionEngine:
             result.logs.append(traceback.format_exc())
             return result
 
+    @staticmethod
+    def _crash_retry_allowed(result: ActionResult) -> bool:
+        """崩溃失败是否允许「重建页面后重试」。
+
+        动作在点击已派发 / 请求可能已提交时把 ``crash_retry_safe`` 置 False：
+        这类失败重试会造成重复评论 / 转发，宁可交给 on_error 处理。
+        """
+        details = result.error_details or {}
+        return details.get("crash_retry_safe", True) is not False
+
     async def _retry_after_page_crash(
         self,
         action: BaseAction,
@@ -580,7 +597,24 @@ class ExecutionEngine:
         - 重试只做一次：再崩说明是浏览器级问题（内存耗尽 / 渲染异常），继续建页只会堆积；
         - 返回 None 表示没能重试，调用方保留首次失败结果，避免掩盖真实错误。
         """
-        new_page = await recover_page(current_page)
+        # 其他入口（页面注册表自愈 / WebRTC 看门狗）可能已经先一步重建了页面：
+        # 直接复用注册表里的新页，避免同一次崩溃堆出两个页面。
+        # 用 peek 而不是 get：get 会把崩溃页的登记清掉，导致下面的 replace_page
+        # 找不到 old → new，WebRTC 帧源就收不到换页事件。
+        new_page = None
+        if registry_key is not None:
+            existing = page_registry.peek(registry_key, page_alias)
+            if is_usable(existing) and existing is not current_page:
+                new_page = existing
+                logger.warning(
+                    f"[ExecutionEngine] 页面已由其他入口重建，复用注册表页面: {action_id}"
+                )
+        if new_page is None:
+            # 重建后回到崩溃前的地址：否则重试的同一个动作只会在 about:blank 上
+            # 得到「元素不存在」，重建重试失去意义。仅 http/https 可恢复。
+            new_page = await recover_page(
+                current_page, restore_url=restorable_url(current_page)
+            )
         if new_page is None:
             logger.error(
                 f"[ExecutionEngine] 页面崩溃且无法重建（浏览器可能已退出）: {action_id}"

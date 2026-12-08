@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from app.models.runtime.webrtc_models import StreamQualityLevelEnum, WebRTCSessionConfig
+from app.services.RPA_browser.session.page_health import page_url
 from .video_frame_producer import FrameSlot, VideoFrameProducer
 
 if TYPE_CHECKING:
@@ -103,21 +104,54 @@ class PageFrameSource:
 
     async def ensure_started(self) -> None:
         """确保帧源在采集（幂等）。"""
-        if self._started:
-            return
-        await self.producer.start()
-        self._started = True
-        logger.debug(
-            f"帧源已启动: page_index={self.page_index} (观看者={len(self._viewer_ids)})"
-        )
+        async with self._lock:
+            if self._started:
+                return
+            await self.producer.start()
+            self._started = True
+            logger.debug(
+                f"帧源已启动: page_index={self.page_index} "
+                f"(观看者={len(self._viewer_ids)})"
+            )
 
     async def stop(self) -> None:
         """停止采集并释放 screencast（幂等）。"""
-        if not self._started:
-            return
-        await self.producer.stop()
-        self._started = False
-        logger.debug(f"帧源已停止: page_index={self.page_index}")
+        async with self._lock:
+            if not self._started:
+                return
+            await self.producer.stop()
+            self._started = False
+            logger.debug(f"帧源已停止: page_index={self.page_index}")
+
+    async def rebind_page(self, new_page: "Page") -> bool:
+        """把帧源绑定到新页面（崩溃重建 / 换页后调用），并重启 screencast。
+
+        与 ``reconcile`` 共用同一把锁：切档、暂停、换页互斥执行，
+        保证同一页面任何时刻最多只有一个 screencast 会话。
+
+        Returns:
+            bool: 重绑（含重启 screencast）是否成功；失败时帧源已不可用，
+            由调用方销毁并让观看者重连。
+        """
+        async with self._lock:
+            if new_page is self.page:
+                return True
+            old_page = self.page
+            self.page = new_page
+            try:
+                await self.producer.replace_page(new_page)
+            except Exception as exc:  # noqa: BLE001 - 由调用方统一收口
+                logger.error(
+                    f"[PageFrameSource] 帧源换页后重启 screencast 失败: "
+                    f"page_index={self.page_index}, error={exc}"
+                )
+                return False
+            logger.info(
+                f"[PageFrameSource] 帧源已重绑到新页面: page_index={self.page_index} "
+                f"(旧={_page_desc(old_page)} 新={_page_desc(new_page)} "
+                f"观看者={len(self._viewer_ids)})"
+            )
+            return True
 
     # ── 档位 / 暂停仲裁 ──
 
@@ -148,3 +182,8 @@ class PageFrameSource:
 
 
 __all__ = ["PageFrameSource"]
+
+
+def _page_desc(page: "Page") -> str:
+    """日志用的页面一句话描述（读取失败不抛出）。"""
+    return page_url(page, "<about:blank>")[:80]

@@ -262,6 +262,20 @@ class ViewerStream:
         """刷新活跃时间（信令与心跳都会调用）。"""
         self._last_activity = time.time()
 
+    def mark_unusable(self, reason: str = "") -> None:
+        """标记本观看者的帧源已不可用（页面无法恢复），需要前端重新建流。
+
+        只改状态、不主动关闭 PeerConnection：前端「连续无字节流入」的看门狗
+        会据此在数秒内自动重连；会话状态 SSE 也会把 `state=error` 直接下发给界面。
+        """
+        if self._state == WebRTCStreamState.CLOSED:
+            return
+        self._state = WebRTCStreamState.ERROR
+        logger.warning(
+            f"观看者帧源不可用，等待前端重连: {self.stream_key} "
+            f"(reason={reason or '-'})"
+        )
+
     # ── 观看者级档位 / 暂停 ──
 
     @property

@@ -19,8 +19,10 @@ WebRTCStreamManager - WebRTC 流管理器（多观看者并发直播）
 
 from __future__ import annotations
 
+import asyncio
+import time
 import weakref
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from loguru import logger
 
@@ -32,8 +34,24 @@ from app.models.runtime.webrtc_models import (
     ViewerStreamInfo,
     WebRTCSessionConfig,
 )
+from app.services.RPA_browser.session.page_health import (
+    is_crash_error,
+    is_usable,
+    mark_crashed,
+    probe_frame_progress,
+    recover_page,
+    restorable_url,
+    restore_page_visibility,
+)
+from app.services.RPA_browser.session.page_registry import (
+    DEFAULT_PAGE_ALIAS,
+    page_registry,
+)
 from .frame_source import PageFrameSource
 from .viewer_stream import ViewerStream
+
+if TYPE_CHECKING:  # pragma: no cover - 仅类型标注
+    from botright.playwright_mock import Page
 
 
 class WebRTCStreamManager:
@@ -47,6 +65,15 @@ class WebRTCStreamManager:
     会话级闲置降级 / 挂起仍由 LiveService 的三级软着陆统一驱动
     （见 docs/be-message-统一计划书.md §5.15），本管理器不自行注册定时任务。
     """
+
+    #: 帧源看门狗检查间隔（秒）：页面崩溃 / rAF 冻结都不是事件驱动的可靠信号，
+    #: 需要一个低频轮询兜底。2s 足够让画面在「数秒内」恢复，开销可忽略。
+    _WATCHDOG_INTERVAL_SECONDS: float = 2.0
+    #: 连续多少秒没有新帧才做一次 rAF 探测（静态页面 screencast 本来就不产帧，
+    #: 直接用 rAF 结果区分「静态」与「渲染冻结」，避免误把静态页拉前台）。
+    _FRAME_STALL_SECONDS: float = 30.0
+    #: 页面崩溃后两次「主动重建」之间的最小间隔（秒），避免看门狗刷屏建页。
+    _RECOVERY_MIN_INTERVAL_SECONDS: float = 5.0
 
     def __init__(self, session):
         """
@@ -66,6 +93,21 @@ class WebRTCStreamManager:
 
         # 档位（压缩率 / 帧率）参数只与页面有关，全会话共用一份
         self._config = self._build_config()
+
+        # ── 页面崩溃后的帧源自愈（见 docs：renderer 崩溃恢复）──
+        # 会话键 (mid, browser_id)：用于在注册表里找回「被重建页替换掉的」别名
+        self._session_key: tuple[int, int] | None = None
+        self._listener_attached: bool = False
+        # 后台任务集合（持有强引用，避免任务被 GC 提前回收）
+        self._background_tasks: set[asyncio.Task] = set()
+        self._watchdog_task: asyncio.Task | None = None
+        # page_index → (最近一次 emitted_frames, 该值最近一次变化的单调时间)
+        self._frame_state: dict[int, tuple[int, float]] = {}
+        # page_index → 最近一次主动重建时间（限流）
+        self._recovery_at: dict[int, float] = {}
+        # page_index → 最近一次绑定的页面：帧源被销毁后，前端重连时仍能找回
+        # 已重建的新页（多页面场景下 session.all_pages 的下标可能已经漂移）。
+        self._last_page: dict[int, "Page"] = {}
 
     @staticmethod
     def _build_config() -> WebRTCSessionConfig:
@@ -137,17 +179,38 @@ class WebRTCStreamManager:
         if session is None:
             raise RuntimeError("Session 已被回收，无法创建流")
 
+        self._bind_session_identity(session)
+
         pages = session.all_pages
         if page_index >= len(pages):
             raise IndexError(f"页面索引 {page_index} 超出范围 (共 {len(pages)} 个页面)")
+
+        # 已有帧源且仍可用时以它为准确目标：页面崩溃重建后 session.all_pages
+        # 的下标可能已指向旧页 / 别的页，而帧源已经重绑到真正的重建页。
+        existing_source = self._sources.get(page_index)
+        if existing_source is not None and is_usable(existing_source.page):
+            target_page = existing_source.page
+        elif is_usable(self._last_page.get(page_index)):
+            # 帧源曾被销毁（恢复失败），前端重连时优先回到已知的新页面
+            target_page = self._last_page[page_index]
+        else:
+            target_page = await self._resolve_stream_page(page_index, pages)
+        self._last_page[page_index] = target_page
 
         # 幂等重连：同一观看者再次 offer 时先关掉自己的旧连接（只影响自己）
         await self.close_viewer(viewer_id)
 
         source = self._sources.get(page_index)
         if source is None:
-            source = PageFrameSource(page_index, pages[page_index], self._config)
+            source = PageFrameSource(page_index, target_page, self._config)
             self._sources[page_index] = source
+        elif source.page is not target_page and is_usable(target_page):
+            # 注册表已换页但事件尚未处理 / 帧源还绑着死页面：以本次解析结果为准
+            if not await source.rebind_page(target_page):
+                await self._abort_source(page_index, "复用帧源换页后重启失败")
+                raise RuntimeError("帧源重建后无法启动 screencast，请稍后重新连接")
+
+        self._ensure_watchdog()
 
         mid = session.playwright_instance.mid
         browser_id = session.playwright_instance.browser_id
@@ -220,11 +283,14 @@ class WebRTCStreamManager:
         if source is not None:
             source.unregister_viewer(viewer.viewer_id, viewer.slot)
         await self._reconcile_page(viewer.page_index)
+        self._detach_if_idle()
         return True
 
     async def close_all_streams(self) -> None:
         """关闭所有观看者与帧源（幂等）。"""
         if not self._viewers and not self._sources:
+            await self._stop_watchdog()
+            self._detach_listener()
             return
 
         logger.info(f"关闭所有 WebRTC 流（观看者 {len(self._viewers)} 个）")
@@ -238,6 +304,11 @@ class WebRTCStreamManager:
             except Exception as e:
                 logger.error(f"停止帧源失败: page_index={page_index}, error: {e}")
         self._sources.clear()
+        await self._stop_watchdog()
+        self._detach_listener()
+        self._frame_state.clear()
+        self._recovery_at.clear()
+        self._last_page.clear()
         logger.info("所有 WebRTC 流已关闭")
 
     # ── 观看者级操作（档位 / 暂停 / 可见性） ──
@@ -465,6 +536,250 @@ class WebRTCStreamManager:
 
     # ── 内部辅助 ──
 
+    def _bind_session_identity(self, session) -> None:
+        """记录会话键并挂上「页面被替换」监听（幂等）。"""
+        try:
+            instance = session.playwright_instance
+            self._session_key = (int(instance.mid), int(instance.browser_id))
+        except (AttributeError, TypeError, ValueError):
+            self._session_key = None
+        if not self._listener_attached:
+            page_registry.add_replace_listener(self._on_page_replaced)
+            self._listener_attached = True
+
+    def _detach_listener(self) -> None:
+        if self._listener_attached:
+            page_registry.remove_replace_listener(self._on_page_replaced)
+            self._listener_attached = False
+
+    async def _resolve_stream_page(self, page_index: int, pages: list) -> "Page":
+        """取本次观看应绑定的页面；崩溃时走注册表自愈，仍不可用则明确报错。"""
+        target = pages[page_index]
+        if is_usable(target):
+            return target
+        key = self._session_key
+        if key is not None:
+            # 只按「该页面自己登记的别名」找回新页；没有登记时绝不猜测别名，
+            # 避免把观看者悄悄切到别的页面上。
+            alias = page_registry.find_alias(key, target)
+            if alias is None and page_index == 0:
+                alias = DEFAULT_PAGE_ALIAS
+            if alias is not None:
+                resolved = await page_registry.resolve(key, alias, fallback=None)
+                if is_usable(resolved):
+                    logger.warning(
+                        f"[WebRTC] 观看页面不可用，已从注册表解析到重建页: "
+                        f"page_index={page_index} alias={alias}"
+                    )
+                    return resolved
+        raise RuntimeError(
+            f"页面 {page_index} 不可用（renderer 崩溃或页面已关闭），"
+            "且注册表无法重建该页面；请等待工作流恢复后重新建立直播"
+        )
+
+    def _on_page_replaced(self, key, old_page, new_page) -> None:
+        """注册表换页回调（同步）：把重绑调度到后台，绝不阻塞动作执行。"""
+        if self._session_key is not None and key != self._session_key:
+            return
+        if not self._sources:
+            return
+        self._spawn(self._rebind_sources(old_page, new_page))
+
+    def _spawn(self, coro) -> None:
+        """调度后台任务并持有强引用（asyncio 只弱引用任务）。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return
+        task = loop.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _rebind_sources(self, old_page, new_page) -> None:
+        """把所有仍绑在 ``old_page`` 上的帧源改绑到 ``new_page`` 并重启采集。"""
+        for page_index, source in list(self._sources.items()):
+            if source.page is not old_page:
+                continue
+            bound = await source.rebind_page(new_page)
+            if bound:
+                self._frame_state.pop(page_index, None)
+                self._last_page[page_index] = new_page
+                logger.warning(
+                    f"[WebRTC] 页面重建，帧源已重绑并重启 screencast: "
+                    f"page_index={page_index} 观看者={source.viewer_count}"
+                )
+            else:
+                await self._abort_source(page_index, "帧源重绑后 screencast 重启失败")
+
+    async def _abort_source(self, page_index: int, reason: str) -> None:
+        """销毁无法恢复的帧源，并把观看者标记为需要重连。
+
+        刻意**不主动关闭观看者的 PeerConnection**：前端看门狗以「已连接但持续
+        0 字节」为依据自动重连，保留连接能让它走既有的自动恢复路径；同时
+        `state=error` 会随会话状态 SSE 下发，界面能明确显示异常。
+        """
+        source = self._sources.pop(page_index, None)
+        self._frame_state.pop(page_index, None)
+        self._recovery_at.pop(page_index, None)
+        if source is None:
+            return
+        self._last_page[page_index] = source.page
+        viewer_ids = sorted(source.viewer_ids)
+        try:
+            await source.stop()
+        except Exception as exc:  # noqa: BLE001 - 销毁阶段只记录
+            logger.warning(f"[WebRTC] 销毁帧源时出错（忽略）: {exc}")
+        for viewer_id in viewer_ids:
+            viewer = self._viewers.get(viewer_id)
+            if viewer is not None:
+                viewer.mark_unusable(reason)
+        logger.error(
+            f"[WebRTC] 帧源恢复失败，已销毁并标记观看者需要重连: "
+            f"page_index={page_index} viewers={viewer_ids} reason={reason}"
+        )
+        self._notify_status()
+
+    def _notify_status(self) -> None:
+        """把观看者状态变化推给 SSE（惰性导入，避免与 live_service 循环依赖）。"""
+        key = self._session_key
+        if key is None:
+            return
+        try:
+            from app.services.RPA_browser.session.live_service import live_service
+
+            live_service.notify_session_status(*key)
+        except Exception as exc:  # noqa: BLE001 - 状态推送失败不影响流生命周期
+            logger.debug(f"[WebRTC] 推送会话状态失败（忽略）: {exc}")
+
+    async def _recover_unusable_source(
+        self, page_index: int, source: PageFrameSource
+    ) -> None:
+        """页面崩溃后的兜底自愈：按注册表重建，注册表不可用时直接重建页面。"""
+        now = time.monotonic()
+        last = self._recovery_at.get(page_index, 0.0)
+        if now - last < self._RECOVERY_MIN_INTERVAL_SECONDS:
+            return
+        self._recovery_at[page_index] = now
+
+        old_page = source.page
+        new_page = None
+        try:
+            key = self._session_key
+            alias = page_registry.find_alias(key, old_page) if key is not None else None
+            if key is not None and alias is not None:
+                new_page = await page_registry.resolve(key, alias, fallback=None)
+            if not is_usable(new_page):
+                new_page = await recover_page(
+                    old_page, restore_url=restorable_url(old_page)
+                )
+        except Exception as exc:  # noqa: BLE001 - 重建失败走销毁分支
+            logger.warning(f"[WebRTC] 看门狗重建页面失败: page_index={page_index}, {exc}")
+            new_page = None
+
+        if new_page is None:
+            await self._abort_source(page_index, "页面崩溃且无法重建")
+            return
+        await self._rebind_sources(old_page, new_page)
+
+    async def _check_frame_stall(self, page_index: int, source: PageFrameSource) -> None:
+        """页面可用但长期 0 帧时，用 rAF 探测区分「静态页」与「渲染冻结」。"""
+        if source.producer.is_paused:
+            return
+        frames = source.producer.emitted_frames
+        now = time.monotonic()
+        previous = self._frame_state.get(page_index)
+        if previous is None or previous[0] != frames:
+            self._frame_state[page_index] = (frames, now)
+            return
+        if now - previous[1] < self._FRAME_STALL_SECONDS:
+            return
+        # 先重置计时再探测：探测本身有上限，不会把看门狗变成新的挂死点
+        self._frame_state[page_index] = (frames, now)
+        progress = await probe_frame_progress(source.page, window_ms=300)
+        if progress.error is not None and is_crash_error(progress.error):
+            # 崩溃标记可能因事件延迟 / 未挂监听而缺失：探测异常本身就是证据
+            mark_crashed(source.page, reason="帧探测异常")
+            await self._recover_unusable_source(page_index, source)
+            return
+        if not progress.renderer_frozen:
+            logger.debug(
+                f"[WebRTC] 帧源 {int(self._FRAME_STALL_SECONDS)}s 无新帧但页面正常产帧"
+                f"（静态页面），不干预: page_index={page_index} {progress.describe()}"
+            )
+            return
+        logger.warning(
+            f"[WebRTC] 帧源长期无新帧且页面未产帧，尝试恢复页面可见性: "
+            f"page_index={page_index} {progress.describe()}"
+        )
+        await restore_page_visibility(source.page)
+
+    def _ensure_watchdog(self) -> None:
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._watchdog_task = loop.create_task(self._watchdog_loop())
+        self._watchdog_task.add_done_callback(self._on_watchdog_done)
+
+    def _on_watchdog_done(self, task: asyncio.Task) -> None:
+        if self._watchdog_task is task:
+            self._watchdog_task = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(f"[WebRTC] 帧源看门狗异常退出: {exc}")
+
+    async def _stop_watchdog(self) -> None:
+        task, self._watchdog_task = self._watchdog_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 - 收尾不抛
+                pass
+
+    async def _watchdog_loop(self) -> None:
+        """帧源看门狗：崩溃页自动重建重绑，冻结页尝试恢复可见性。"""
+        try:
+            while True:
+                if not self._sources:
+                    return
+                await asyncio.sleep(self._WATCHDOG_INTERVAL_SECONDS)
+                for page_index, source in list(self._sources.items()):
+                    if source.viewer_count == 0 or not source.is_started:
+                        continue
+                    try:
+                        if not is_usable(source.page):
+                            await self._recover_unusable_source(page_index, source)
+                            continue
+                        await self._check_frame_stall(page_index, source)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - 单页失败不拖垮看门狗
+                        logger.warning(
+                            f"[WebRTC] 帧源看门狗检查失败: page_index={page_index}, {exc}"
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 看门狗退出不影响已有流
+            logger.error(f"[WebRTC] 帧源看门狗退出: {exc}")
+
+    def _detach_if_idle(self) -> None:
+        """无帧源且无观看者时释放监听（会话仍可再次拉起）。
+
+        看门狗不在这里 cancel：它可能正在执行页面重建，硬取消会把「建了一半」
+        的恢复流程打断；循环下一拍看到 `_sources` 为空会自行退出。
+        """
+        if self._sources or self._viewers:
+            return
+        self._detach_listener()
+        self._frame_state.clear()
+        self._recovery_at.clear()
+
     def _viewers_of(self, page_index: int) -> list[ViewerStream]:
         """该页上的所有观看者"""
         return [v for v in self._viewers.values() if v.page_index == page_index]
@@ -485,6 +800,8 @@ class WebRTCStreamManager:
             # 无人观看：停止采集并回收（释放 screencast 与解码开销）
             await source.stop()
             self._sources.pop(page_index, None)
+            self._frame_state.pop(page_index, None)
+            self._recovery_at.pop(page_index, None)
             logger.debug(f"帧源已回收（该页已无观看者）: page_index={page_index}")
             return
         await source.reconcile(viewers)

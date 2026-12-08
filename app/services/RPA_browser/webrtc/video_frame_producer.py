@@ -450,6 +450,33 @@ class VideoFrameProducer:
         except Exception as e:
             logger.error(f"重启 screencast 失败: {e}")
 
+    async def replace_page(self, new_page: Page) -> None:
+        """把帧源从旧页面切换到新页面（页面崩溃重建后调用）。
+
+        screencast 会话与 Page 对象一一绑定：旧 Page 的 renderer 已经死亡时，
+        已启动的会话永远不再产帧，必须 dispose 后在新页面上重新 start。
+        调用方（``PageFrameSource``）已串行化，因此同一页面不会出现两个会话。
+
+        Raises:
+            Exception: 新页面启动 screencast 失败时向上抛，由调用方决定销毁帧源
+                （绝不静默保留一个永远不产帧的会话）。
+        """
+        self.page = new_page
+        if not self._is_running or self._paused:
+            # 未采集 / 全员暂停：只更新绑定，start()/恢复时会按新页面启动
+            return
+
+        await self._stop_screencast()
+        self._drain_queue()
+        # 清掉各观看者槽里的旧页面画面，避免重绑后先闪一帧崩溃前的残影
+        for slot in list(self._slots):
+            slot.clear()
+        await self._start_screencast()
+        logger.info(
+            f"Screencast 已切换到新页面 (quality={self._quality}, "
+            f"size={self._resolve_screencast_size()})"
+        )
+
     async def _stop_screencast(self):
         """停止 screencast 会话。
 
@@ -709,6 +736,11 @@ class VideoFrameProducer:
     def is_running(self) -> bool:
         """检查生产者是否正在运行"""
         return self._is_running
+
+    @property
+    def emitted_frames(self) -> int:
+        """累计成功广播的帧数（供帧停顿看门狗判断「是否长期 0 帧」）"""
+        return self._emitted_frames
 
     @property
     def queue_size(self) -> int:

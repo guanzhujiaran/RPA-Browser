@@ -128,6 +128,15 @@ class Botright(AsyncObject):
         # playwright_mock.launch_args.build_launch_args 负责合并「driver 的 + 这里的」为一条，
         # 并用 ignore_default_args 抑制 driver 那份，所以最终命令行里这两个开关也只出现一次。
         # fmt: off
+        # ⚠️ 渲染确定性开关已移除（renderer SIGSEGV 排查，2026-12）：
+        #   --enable-surface-synchronization
+        #   --run-all-compositor-stages-before-draw
+        #   --disable-threaded-animation
+        #   --disable-partial-raster
+        # 这组开关要求合成器按同步 / 单线程方式工作，在 Chromium 150 + 指纹构建下
+        # 与 WASM(JIT) 页面、WebRTC / Media 线程组合时出现主线程 SIGSEGV（崩溃 PC
+        # 落在匿名可执行内存）。移除后恢复浏览器默认合成策略；如需回滚，把这四个
+        # 字符串原样加回本列表即可（不影响其他指纹参数）。
         self.flags = ['--no-pings', '--mute-audio',
                       '--disable-cloud-import', '--disable-gesture-typing',
                       '--disable-offer-store-unmasked-wallet-cards', '--disable-offer-upload-credit-cards',
@@ -143,11 +152,10 @@ class Botright(AsyncObject):
                       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                       '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-session-crashed-bubble',
                       '--disable-crash-reporter', '--disable-translate', '--hide-scrollbars',
-                      '--font-render-hinting=none', '--disable-logging', '--enable-surface-synchronization',
-                      '--run-all-compositor-stages-before-draw', '--disable-threaded-animation',
+                      '--font-render-hinting=none', '--disable-logging',
                       '--disable-threaded-scrolling', '--disable-checker-imaging',
                       '--disable-new-content-rendering-timeout', '--disable-image-animation-resync',
-                      '--disable-partial-raster', '--blink-settings=primaryHoverType=2,availableHoverTypes=2,'
+                      '--blink-settings=primaryHoverType=2,availableHoverTypes=2,'
                                                   'primaryPointerType=4,availablePointerTypes=4',
                       '--disable-layer-tree-host-memory-pressure']
         # fmt: on

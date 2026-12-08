@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,7 @@ from app.services.RPA_browser.session.page_health import (
     attach_crash_watcher,
     is_usable,
     recover_page,
+    restorable_url,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型标注
@@ -29,6 +31,9 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型标注
 
 #: 会话键：(mid, browser_id)
 SessionKey = tuple[int, int]
+
+#: 页面被替换（崩溃重建 / 回退换页）时的监听器签名：(会话键, 旧页面, 新页面)
+PageReplacedListener = Callable[[SessionKey, "Page", "Page"], None]
 
 #: 默认页面别名（运行开始时绑定会话当前页，不属于任何运行）
 DEFAULT_PAGE_ALIAS = "main"
@@ -79,6 +84,42 @@ class PageRegistry:
 
     def __init__(self) -> None:
         self._sessions: dict[SessionKey, SessionPages] = {}
+        #: 页面替换监听器（同步回调）：WebRTC 帧源等「绑定在某个 Page 上」的
+        #: 长期消费者据此把绑定改到重建后的新页面。
+        self._replace_listeners: set[PageReplacedListener] = set()
+        #: 会话级自愈互斥锁：同一次崩溃只允许一个入口重建页面。
+        self._recovery_locks: dict[SessionKey, asyncio.Lock] = {}
+
+    def _recovery_lock(self, key: SessionKey) -> asyncio.Lock:
+        lock = self._recovery_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._recovery_locks[key] = lock
+        return lock
+
+    # ── 页面替换事件 ───────────────────────────────
+
+    def add_replace_listener(self, listener: PageReplacedListener) -> None:
+        """注册页面替换监听器（幂等）。回调必须同步且不得抛错影响注册表。"""
+        self._replace_listeners.add(listener)
+
+    def remove_replace_listener(self, listener: PageReplacedListener) -> None:
+        """注销页面替换监听器。"""
+        self._replace_listeners.discard(listener)
+
+    def _notify_replaced(self, key: SessionKey, old: "Page | None", new: "Page") -> None:
+        """广播「别名已从 old 改指 new」。
+
+        只做通知，不做任何异步等待：调用方（动作层 / 引擎）正处于关键路径，
+        监听器必须自行把重活调度到后台任务。
+        """
+        if old is None or old is new:
+            return
+        for listener in tuple(self._replace_listeners):
+            try:
+                listener(key, old, new)
+            except Exception as exc:  # noqa: BLE001 - 监听器失败不得影响换页
+                logger.warning(f"[PageRegistry] 页面替换监听器执行失败（忽略）: {exc}")
 
     # ── 别名绑定 ───────────────────────────────────
 
@@ -86,9 +127,12 @@ class PageRegistry:
         """把会话当前页绑定为默认别名 ``main``（运行开始时调用，不属于运行）。"""
         attach_crash_watcher(page)
         session = self._sessions.setdefault(key, SessionPages())
+        previous = session.entries.get(DEFAULT_PAGE_ALIAS)
         session.entries[DEFAULT_PAGE_ALIAS] = PageEntry(
             alias=DEFAULT_PAGE_ALIAS, page=page, owner_run_id=""
         )
+        if previous is not None:
+            self._notify_replaced(key, previous.page, page)
 
     def get(self, key: SessionKey, alias: str) -> Page | None:
         """按别名取页面；不存在 / 已关闭 / **已崩溃** 返回 None。"""
@@ -102,6 +146,19 @@ class PageRegistry:
             session.entries.pop(alias, None)
             return None
         return entry.page
+
+    def peek(self, key: SessionKey, alias: str) -> Page | None:
+        """按别名取页面，**不判断可用性、不删除登记**（只读窥视）。
+
+        与 :meth:`get` 的区别：``get`` 会把崩溃 / 关闭的登记顺手清掉，而
+        「崩溃后复用 / 重建」路径需要保留这条登记，才能把 ``old → new``
+        的替换事件准确广播给页面级消费者（如 WebRTC 帧源）。
+        """
+        session = self._sessions.get(key)
+        if session is None:
+            return None
+        entry = session.entries.get(alias)
+        return entry.page if entry is not None else None
 
     async def resolve(
         self,
@@ -136,38 +193,52 @@ class PageRegistry:
         if entry is not None and is_usable(entry.page):
             return entry.page
 
-        if is_usable(fallback):
-            attach_crash_watcher(fallback)
+        # 自愈可能由多个入口并发触发（动作执行 / 引擎崩溃重试 / WebRTC 看门狗），
+        # 串行化后重读登记，避免同一次崩溃被各自重建一次、堆出多个页面。
+        async with self._recovery_lock(key):
+            entry = session.entries.get(alias)
+            if entry is not None and is_usable(entry.page):
+                return entry.page
+
+            if is_usable(fallback):
+                attach_crash_watcher(fallback)
+                previous = entry.page if entry is not None else None
+                session.entries[alias] = PageEntry(
+                    alias=alias,
+                    page=fallback,
+                    owner_run_id=(
+                        entry.owner_run_id if entry is not None else owner_run_id
+                    ),
+                )
+                if entry is not None:
+                    logger.warning(
+                        f"[PageRegistry] 别名 {alias} 登记的页面不可用，"
+                        f"已回退到调用方页面: session={key}"
+                    )
+                    self._notify_replaced(key, previous, fallback)
+                return fallback
+
+            # 两者都不可用：用登记页（登记已被清理时用调用方页面）作为重建源。
+            # 崩溃页虽然不能操作，但它的 context 通常还活着，足够建一个新页面。
+            source = entry.page if entry is not None else fallback
+            if source is None:
+                return None
+
+            # 重建后回到崩溃前的地址：否则新页面是 about:blank，重试的同一个动作
+            # 只会得到「元素不存在」，重建重试就失去了意义。仅接受 http/https。
+            recovered = await recover_page(source, restore_url=restorable_url(source))
+            if recovered is None:
+                if entry is not None:
+                    session.entries.pop(alias, None)
+                return None
             session.entries[alias] = PageEntry(
                 alias=alias,
-                page=fallback,
+                page=recovered,
                 owner_run_id=entry.owner_run_id if entry is not None else owner_run_id,
             )
-            if entry is not None:
-                logger.warning(
-                    f"[PageRegistry] 别名 {alias} 登记的页面不可用，"
-                    f"已回退到调用方页面: session={key}"
-                )
-            return fallback
-
-        # 两者都不可用：用登记页（登记已被清理时用调用方页面）作为重建源。
-        # 崩溃页虽然不能操作，但它的 context 通常还活着，足够建一个新页面。
-        source = entry.page if entry is not None else fallback
-        if source is None:
-            return None
-
-        recovered = await recover_page(source)
-        if recovered is None:
-            if entry is not None:
-                session.entries.pop(alias, None)
-            return None
-        session.entries[alias] = PageEntry(
-            alias=alias,
-            page=recovered,
-            owner_run_id=entry.owner_run_id if entry is not None else owner_run_id,
-        )
-        await self._notify(session)
-        return recovered
+            self._notify_replaced(key, source, recovered)
+            await self._notify(session)
+            return recovered
 
     def set_page(
         self,
@@ -181,11 +252,13 @@ class PageRegistry:
         attach_crash_watcher(page)
         session = self._sessions.setdefault(key, SessionPages())
         entry = session.entries.get(alias)
+        previous = entry.page if entry is not None else None
         session.entries[alias] = PageEntry(
             alias=alias,
             page=page,
             owner_run_id=entry.owner_run_id if entry is not None else owner_run_id,
         )
+        self._notify_replaced(key, previous, page)
 
     def replace_page(self, old: Page, new: Page) -> int:
         """把所有仍指向 ``old`` 的别名改指 ``new``（动作层重建后回写注册表）。
@@ -194,11 +267,12 @@ class PageRegistry:
             受影响的别名数量。
         """
         replaced = 0
-        for session in self._sessions.values():
+        for key, session in self._sessions.items():
             for entry in session.entries.values():
                 if entry.page is old:
                     entry.page = new
                     replaced += 1
+                    self._notify_replaced(key, old, new)
         if replaced:
             logger.info(f"[PageRegistry] 重建页面后重绑别名: {replaced} 个")
         return replaced
@@ -329,6 +403,7 @@ class PageRegistry:
         包装对象，而包装对象又持有 PageImpl、context 与页面级事件回调；
         只要有一条登记还在，整棵树就不可回收（每轮任务都留一整套页面在内存里）。
         """
+        self._recovery_locks.pop(key, None)
         session = self._sessions.pop(key, None)
         if session is not None:
             session.entries.clear()
@@ -505,6 +580,7 @@ __all__ = [
     "PageEntry",
     "PageRegistry",
     "PageRegistryError",
+    "PageReplacedListener",
     "SessionKey",
     "page_registry",
 ]

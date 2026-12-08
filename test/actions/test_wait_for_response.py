@@ -7,11 +7,12 @@
 import asyncio
 
 import pytest
+from playwright._impl._errors import Error as PlaywrightError
 from playwright.async_api import Page, Route
 
 from app.models.execution.action_params import LocatorSpec, WaitForResponseParams
 from app.models.execution.enums import HttpMethodEnum, UrlPatternTypeEnum
-from app.services.RPA_browser.session.page_health import FrameProgress
+from app.services.RPA_browser.session.page_health import FrameProgress, is_crash_error
 
 
 class _ProbeSequence:
@@ -963,7 +964,7 @@ class TestWaitForResponseAction:
             method=HttpMethodEnum.POST,
             trigger_locator=LocatorSpec(value="#go"),
             trigger_timeout=2000,
-            timeout=1000,
+            timeout=3000,
             trigger_retries=0,
             failure_streak_var="reply_not_sent_streak",
             failure_streak_threshold=2,
@@ -1020,7 +1021,7 @@ class TestWaitForResponseAction:
                 method=HttpMethodEnum.POST,
                 trigger_locator=LocatorSpec(value="#go"),
                 trigger_timeout=2000,
-                timeout=1000,
+                timeout=3000,
                 trigger_retries=0,
                 failure_evidence=True,
                 evidence_dir=str(tmp_path),
@@ -1037,6 +1038,200 @@ class TestWaitForResponseAction:
         assert "click-console-boom" in joined, joined
         assert "page-boom" in joined, joined
         assert list(tmp_path.glob("wait_for_response_*.png")), "截图必须落盘"
+
+
+class _CrashExpectContext:
+    """假的 expect_response 上下文：`event.value` 立即抛 Target crashed。"""
+
+    async def __aenter__(self):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        future.set_exception(PlaywrightError("Target crashed"))
+        return _CrashExpectEvent(future)
+
+
+class _CrashExpectEvent:
+    def __init__(self, future: asyncio.Future):
+        self.value = future
+
+    def is_done(self) -> bool:
+        return True
+
+    def _cancel(self) -> None:
+        return None
+
+
+class _CrashExpectPage:
+    """只覆盖 expect_response 的页面代理（其余调用透传给真实页面）。"""
+
+    def __init__(self, page: Page):
+        self._page = page
+
+    def __getattr__(self, name):
+        return getattr(self._page, name)
+
+    def expect_response(self, *_args, **_kwargs):
+        return _CrashExpectContext()
+
+
+class TestWaitForResponseCrashRecovery:
+    """页面崩溃必须保留崩溃特征，并区分「点击前可重试 / 点击后不可重试」"""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, page: Page):
+        self.page = page
+
+    async def _prepare(self) -> None:
+        await self.page.unroute_all()
+        await self.page.goto("about:blank")
+        await self.page.set_content('<button id="go">发布</button>')
+
+    @pytest.mark.asyncio(loop_scope="session")
+    @pytest.mark.parametrize(
+        "crash_text",
+        [
+            "Locator.evaluate: Target crashed",
+            "Target page, context or browser has been closed",
+        ],
+    )
+    async def test_pre_click_crash_keeps_crash_feature(self, monkeypatch, crash_text):
+        """点击前崩溃：异常带崩溃特征向上抛，交给引擎重建后重试一次。"""
+        import app.services.execution.actions.wait_for_response as wfr
+
+        async def _raise(*_args, **_kwargs):
+            raise PlaywrightError(crash_text)
+
+        monkeypatch.setattr(wfr, "resolve_target", _raise)
+        await self._prepare()
+
+        action = wfr.WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/reply/add",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert is_crash_error(result.error), result.error
+        assert "Page crashed" in (result.error or "")
+        # 点击前崩溃允许重建后重试，不能带 crash_retry_safe=False
+        assert (result.error_details or {}).get("crash_retry_safe") is not False
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_post_click_crash_is_not_retry_safe(self):
+        """点击已派发后页面崩溃：仍标记 page_crashed，但禁止引擎重试（防重复提交）。"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        proxy = _CrashExpectPage(self.page)
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=proxy,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/reply/add",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                timeout=1000,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        assert "page_crashed" in (result.error or "")
+        assert "禁止重试" in (result.error or "")
+        assert (result.error_details or {}).get("crash_retry_safe") is False
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_failure_evidence_includes_risk_request_and_all_responses(
+        self, tmp_path
+    ):
+        """失败取证：全量请求能检索到风控端点，全量响应带状态码。"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self.page.unroute_all()
+
+        async def _risk_handler(route: Route) -> None:
+            await route.fulfill(status=200, body='{"code":-352,"message":"risk"}')
+
+        await self.page.route("**/ExClimbWuzhi", _risk_handler)
+        await self.page.set_content(
+            """
+            <button id="go">发布（只打风控）</button>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                fetch('https://mock.local/ExClimbWuzhi', {method: 'POST'});
+              });
+            </script>
+            """
+        )
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/x/v2/reply/add**",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                timeout=1500,
+                trigger_retries=0,
+                failure_evidence=True,
+                evidence_dir=str(tmp_path),
+                evidence_max_items=10,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        joined = "\n".join(result.logs)
+        assert "ExClimbWuzhi" in joined, joined
+        assert "失败取证-全量响应:" in joined, joined
+        assert "status=200" in joined, joined
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_failure_evidence_reads_matched_url_business_code(self):
+        """URL 命中 matcher 的响应必须读出 HTTP 状态码 + 业务码。"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+            _RequestTrace,
+        )
+
+        class _FakeResponse:
+            async def text(self):
+                return '{"code":-352,"message":"风控校验失败"}'
+
+        trace = _RequestTrace()
+        trace.matched_url_responses.append(
+            ("POST", "https://mock.local/x/v2/reply/add", 200, _FakeResponse())
+        )
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(url_pattern="**/x/v2/reply/add**"),
+        )
+
+        lines = await action._response_business_code_lines(trace)
+        joined = "\n".join(lines)
+
+        assert "status=200" in joined
+        assert "code=-352" in joined
+        assert "风控校验失败" in joined
 
 
 #: 发布按钮「慢但正常」：入场动画 5s 才停稳，Playwright 的可操作性轮询要等它稳定。

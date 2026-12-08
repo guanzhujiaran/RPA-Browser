@@ -33,6 +33,17 @@ WINDOW_FRAME_HEIGHT = 131
 MIN_DEVICE_SCALE_FACTOR = 0.5
 MAX_DEVICE_SCALE_FACTOR = 1.75
 
+# 屏幕分辨率 / 视口可编辑范围。只在用户手填时校验，生成路径沿用 browserforge
+# 的真实取值（它可能给出 4096×1728 这类超宽屏）。
+MIN_SCREEN_WIDTH = 1024
+MAX_SCREEN_WIDTH = 5120
+MIN_SCREEN_HEIGHT = 768
+MAX_SCREEN_HEIGHT = 2880
+MIN_VIEWPORT_WIDTH = 800
+MAX_VIEWPORT_WIDTH = 5120
+MIN_VIEWPORT_HEIGHT = 600
+MAX_VIEWPORT_HEIGHT = 2880
+
 # `--fingerprint-brand` 认的是文档里的字面量（首字母大写），而库里存的是
 # ENUM 值（chrome / Edge / Opera / Vivaldi）。下发命令行前统一映射一次。
 BROWSER_BRAND_ARG_VALUES: dict[str, str] = {
@@ -300,6 +311,46 @@ class BaseFingerprintBrowserInitParams(SQLModel):
             "width": self.patchright_screen_width,
             "height": self.patchright_screen_height,
         }
+
+    def normalize_screen_viewport(self) -> None:
+        """收敛 screen / viewport 的关系，并同步指纹 JSON 里的 screen。
+
+        真实浏览器里三者的关系是：
+            screen.width/height >= window.outerWidth/Height >= window.innerWidth/Height
+        headful Chromium 的窗口外框固定占 WINDOW_FRAME_*，所以视口上限是
+        ``screen - 外框``。用户把视口填得比屏幕还大时，按「视口是上限」收敛，
+        避免 window.outerWidth 超过 screen.width 这种物理上不可能的组合。
+        """
+        (
+            self.patchright_viewport_width,
+            self.patchright_viewport_height,
+        ) = clamp_viewport_to_screen(
+            self.patchright_viewport_width,
+            self.patchright_viewport_height,
+            self.patchright_screen_width,
+            self.patchright_screen_height,
+        )
+
+        fingerprint_dict = self.patchright_fingerprint_dict
+        if not isinstance(fingerprint_dict, dict):
+            return
+        screen_dict = fingerprint_dict.get("screen")
+        if not isinstance(screen_dict, dict):
+            return
+
+        width = int(self.patchright_screen_width)
+        height = int(self.patchright_screen_height)
+        screen_dict = dict(screen_dict)
+        screen_dict["width"] = width
+        screen_dict["height"] = height
+        # avail 是任务栏之外的可用区域，不能超过屏幕本身：
+        # 屏幕改小时按新屏幕截断，改大时保留原可用区域（真实机器换大屏后任务栏不会变）。
+        screen_dict["availWidth"] = min(int(screen_dict.get("availWidth") or width), width)
+        screen_dict["availHeight"] = min(
+            int(screen_dict.get("availHeight") or height), height
+        )
+        # 整体替换而不是原地修改：SQLAlchemy 的 JSON 列不会追踪嵌套 dict 的原地变更
+        self.patchright_fingerprint_dict = {**fingerprint_dict, "screen": screen_dict}
 
     # 这些字段是给 playwright launch kwargs 用的（见 base_engines.launch_browser_span），
     # 不是 chromium 命令行开关，不能进入 args，否则会注入 --viewport={'width': ...} 这类非法参数。

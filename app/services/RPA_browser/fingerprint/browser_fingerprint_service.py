@@ -82,6 +82,18 @@ async def _consume_version_fields(
     await apply_versions(browser_info, real_version, brand_version)
 
 
+def _normalize_screen_viewport(browser_info: UserBrowserInfo) -> None:
+    """收敛 screen / viewport（屏幕必须能容纳窗口），并同步指纹 JSON。
+
+    用户可能只改屏幕、只改视口，或把两者填成互相矛盾的值；这里统一按
+    ``viewport <= screen - 窗口外框`` 收敛，保证运行时 outerWidth/Height
+    不会大于 screen.width/height。
+    """
+    normalize = getattr(browser_info, "normalize_screen_viewport", None)
+    if normalize is not None:
+        normalize()
+
+
 class BrowserFingerprintService:
     @staticmethod
     async def upsert_fingerprint(
@@ -202,6 +214,9 @@ class BrowserFingerprintService:
         for key, value in update_data.items():
             setattr(browser_info, key, value)
 
+        # 屏幕 / 视口可能只改了一个：统一收敛关系，避免 screen < 窗口外框 + 视口
+        _normalize_screen_viewport(browser_info)
+
         # 先将browser_info提交到数据库，确保外键引用存在
         session.add(browser_info)
         await session.commit()
@@ -305,6 +320,9 @@ class BrowserFingerprintService:
         await _consume_version_fields(browser_info, update_data)
         for key, value in update_data.items():
             setattr(browser_info, key, value)
+
+        # 屏幕 / 视口可能只改了一个：统一收敛关系并同步指纹 JSON
+        _normalize_screen_viewport(browser_info)
 
         session.add(browser_info)
         await session.commit()

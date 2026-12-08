@@ -546,6 +546,16 @@ def page_url(page: "Page", default: str = "") -> str:
         return default
 
 
+def restorable_url(page: "Page") -> str | None:
+    """崩溃页可用于重建后恢复导航的 URL；不可导航时返回 None。
+
+    只接受 http / https：``about:blank``、``chrome://crash`` 这类地址重建后
+    重放没有意义（后者还会立刻把新页面再打崩一次）。
+    """
+    url = page_url(page)
+    return url if url.startswith(("http://", "https://")) else None
+
+
 def _describe(page: "Page | None") -> str:
     """页面的一句话描述（日志用，失败不影响调用方）。"""
     if page is None:
@@ -567,5 +577,6 @@ __all__ = [
     "probe_frame_progress",
     "probe_page_visibility",
     "recover_page",
+    "restorable_url",
     "restore_page_visibility",
 ]
