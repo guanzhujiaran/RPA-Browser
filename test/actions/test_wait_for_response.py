@@ -940,6 +940,104 @@ class TestWaitForResponseAction:
         assert "inputValue=空" in joined, joined
         assert "nodes=空" in joined, joined
 
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_request_not_sent_circuit_breaker_short_circuits(self):
+        """连续 request_not_sent 达到阈值：置熔断标记，后续调用不再点击"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self.page.set_content(
+            """
+            <button id="go">发布（不发请求）</button>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                window.__clicked = (window.__clicked || 0) + 1;
+              });
+            </script>
+            """
+        )
+        variables: dict = {"_test": True}
+        params = WaitForResponseParams(
+            url_pattern="**/api/reply/add",
+            method=HttpMethodEnum.POST,
+            trigger_locator=LocatorSpec(value="#go"),
+            trigger_timeout=2000,
+            timeout=1000,
+            trigger_retries=0,
+            failure_streak_var="reply_not_sent_streak",
+            failure_streak_threshold=2,
+            circuit_open_var="reply_circuit_open",
+        )
+
+        for _ in range(2):
+            action = WaitForResponseAction.new_action(
+                mid=1, page=self.page, variables=variables, params=params
+            )
+            result = await action.execute()
+            assert not result.success
+            assert "request_not_sent" in (result.error or "")
+
+        assert variables.get("reply_not_sent_streak") == 2
+        assert variables.get("reply_circuit_open") is True
+
+        clicks_before = await self.page.evaluate("window.__clicked || 0")
+        action = WaitForResponseAction.new_action(
+            mid=1, page=self.page, variables=variables, params=params
+        )
+        result = await action.execute()
+        clicks_after = await self.page.evaluate("window.__clicked || 0")
+
+        assert not result.success
+        assert "request_not_sent_circuit_open" in (result.error or "")
+        assert clicks_after == clicks_before, "熔断后不得再点击触发元素"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_failure_evidence_saved_on_request_not_sent(self, tmp_path):
+        """失败取证：截图落盘 + activeElement 摘要 + 全量请求 + console/pageerror"""
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self.page.set_content(
+            """
+            <button id="go">发布（不发请求）</button>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                window.__clicked = (window.__clicked || 0) + 1;
+                console.error('click-console-boom');
+                setTimeout(() => { throw new Error('page-boom'); }, 0);
+              });
+            </script>
+            """
+        )
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/reply/add",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=2000,
+                timeout=1000,
+                trigger_retries=0,
+                failure_evidence=True,
+                evidence_dir=str(tmp_path),
+                evidence_max_items=10,
+            ),
+        )
+        result = await action.execute()
+
+        assert not result.success
+        joined = "\n".join(result.logs)
+        assert "失败取证-截图:" in joined, joined
+        assert "失败取证-activeElement:" in joined, joined
+        assert "失败取证-全量请求:" in joined, joined
+        assert "click-console-boom" in joined, joined
+        assert "page-boom" in joined, joined
+        assert list(tmp_path.glob("wait_for_response_*.png")), "截图必须落盘"
+
 
 #: 发布按钮「慢但正常」：入场动画 5s 才停稳，Playwright 的可操作性轮询要等它稳定。
 #: 这正是实测失败形态（B站发布按钮点击耗时 4.5~7.5s，早期被 3000ms×1.5 的点击

@@ -66,6 +66,13 @@ from app.services.execution.locator import (
 from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 
 from app.services.RPA_browser.session.page_health import is_crash_error, mark_crashed
+from app.services.execution.actions.safe_eval import normalize_text
+
+#: 输入动作的稳定失败标记（error / logs 可直接检索）
+INPUT_WITHOUT_LOCATOR_MARKER = "input_without_locator_blocked"
+EDITOR_MODEL_EMPTY_MARKER = "editor_model_empty"
+EDITOR_MODEL_MISMATCH_MARKER = "editor_model_mismatch"
+EDITOR_MODEL_UNAVAILABLE_MARKER = "editor_model_unavailable"
 
 
 def _click_diagnostic_lines(exc: BaseException) -> list[str]:
@@ -75,11 +82,11 @@ def _click_diagnostic_lines(exc: BaseException) -> list[str]:
 
 
 def _editor_model_value(snapshot: EditorModelSnapshot | None) -> str:
-    """模型值的可辨识预览：优先 inputValue，其次第一个属性。"""
+    """模型值：优先 inputValue 全文（无全文时退回预览）。"""
     if snapshot is None or not snapshot.entries:
         return ""
     entry = snapshot.entry("inputValue") or snapshot.entries[0]
-    return entry.preview
+    return entry.text or entry.preview
 
 
 def _editor_model_nodes_count(snapshot: EditorModelSnapshot | None) -> int:
@@ -90,13 +97,19 @@ def _editor_model_nodes_count(snapshot: EditorModelSnapshot | None) -> int:
     return entry.length if entry is not None and entry.length is not None else -1
 
 
-def _editor_model_error(snapshot: EditorModelSnapshot | None) -> str:
+def _editor_model_error(
+    snapshot: EditorModelSnapshot | None, *, model_ok: bool = True
+) -> str:
     """模型校验失败原因（成功 / 未校验时为空）。"""
     if snapshot is None:
         return ""
     if snapshot.error:
         return snapshot.error
-    return "" if snapshot.ok else "editor_model_empty"
+    if not snapshot.ok:
+        return EDITOR_MODEL_EMPTY_MARKER
+    if not model_ok:
+        return EDITOR_MODEL_MISMATCH_MARKER
+    return ""
 
 
 class ClickAction(BaseAction[ClickParams]):
@@ -309,6 +322,9 @@ class InputAction(BaseAction[InputParams]):
         logs: list[str] = []
         model_snapshot: EditorModelSnapshot | None = None
         fallback_used = False
+        # 模型校验结论：未配置 model_locator / 未校验时为 True；
+        # 只有「模型为空 / 与期望值不一致」才置 False。
+        model_ok_flag = True
 
         async def _verify_model(phase: str) -> EditorModelSnapshot | None:
             """读取编辑器内部模型；未配置 model_locator 时跳过（返回 None）。"""
@@ -321,6 +337,44 @@ class InputAction(BaseAction[InputParams]):
             logger.info(f"[InputAction] {phase}{snapshot.describe()}")
             return snapshot
 
+        def _model_problem(snapshot: EditorModelSnapshot | None) -> str | None:
+            """模型问题分类：None=通过 / empty / mismatch。
+
+            读取失败不在这里分类（由调用方单独按 editor_model_unavailable 处理）；
+            模型只提供 nodes、读不到全文时退化为「非空」校验，避免误杀旧配置。
+            """
+            if snapshot is None or snapshot.error:
+                return None
+            if not snapshot.ok:
+                return EDITOR_MODEL_EMPTY_MARKER
+            if not validated_params.model_match_value:
+                return None
+            text = snapshot.primary_text
+            if text is None:
+                return None
+            if normalize_text(text) == normalize_text(value):
+                return None
+            return EDITOR_MODEL_MISMATCH_MARKER
+
+        def _mismatch_detail(snapshot: EditorModelSnapshot | None) -> str:
+            """不一致时的有界对比信息（期望 / 实际 / 长度）。"""
+            actual = snapshot.primary_text if snapshot is not None else ""
+            actual = "" if actual is None else actual
+            expected_preview = value[:160] + ("…" if len(value) > 160 else "")
+            actual_preview = actual[:160] + ("…" if len(actual) > 160 else "")
+            return (
+                f"期望={expected_preview!r}(len={len(value)}) "
+                f"实际={actual_preview!r}(len={len(actual)}) "
+                f"归一化后期望={normalize_text(value)[:160]!r} "
+                f"归一化后实际={normalize_text(actual)[:160]!r}"
+            )
+
+        def _model_unavailable_error(snapshot: EditorModelSnapshot) -> str:
+            return (
+                f"编辑器模型读取失败（{EDITOR_MODEL_UNAVAILABLE_MARKER}）: "
+                f"{snapshot.describe()}"
+            )
+
         def _result(
             success: bool,
             *,
@@ -330,11 +384,11 @@ class InputAction(BaseAction[InputParams]):
         ) -> ActionResult[InputResult]:
             data = InputResult(
                 value_length=len(value) if value_length is None else value_length,
-                model_ok=True if snapshot is None else snapshot.ok,
+                model_ok=True if snapshot is None else model_ok_flag,
                 model_value=_editor_model_value(snapshot),
                 model_nodes_count=_editor_model_nodes_count(snapshot),
                 model_fallback_used=fallback_used,
-                model_error=_editor_model_error(snapshot),
+                model_error=_editor_model_error(snapshot, model_ok=model_ok_flag),
             )
             return ActionResult(
                 success=success,
@@ -372,6 +426,7 @@ class InputAction(BaseAction[InputParams]):
                     # 避免下游误判「输入已完成」而继续点击发布。
                     if model_locator is not None:
                         model_snapshot = EditorModelSnapshot(error="element_not_found")
+                        model_ok_flag = False
                     return _result(True, snapshot=model_snapshot, value_length=0)
                 fill_kwargs["timeout"] = timeout
                 logger.info(
@@ -379,37 +434,70 @@ class InputAction(BaseAction[InputParams]):
                 )
                 await target.locator.fill(value, **fill_kwargs)
             else:
-                # 没有定位器时，使用 page.keyboard.type 直接输入
-                logger.info("[InputAction] 无 locator，使用 page.keyboard.type 输入")
+                # 没有定位器时默认禁止全局键盘输入：页面存在 fixed header / 弹层
+                # 或被遮挡时，按键会落到错误元素（历史事故：评论文本进了 header 搜索框）。
+                # 只有动作显式声明 allow_keyboard_without_locator=true 才允许旧行为。
+                if not validated_params.allow_keyboard_without_locator:
+                    logger.warning(
+                        f"[InputAction] 未配置 locator，已拒绝 page.keyboard.type"
+                        f"（{INPUT_WITHOUT_LOCATOR_MARKER}）"
+                    )
+                    return _result(
+                        False,
+                        error=(
+                            f"输入失败（{INPUT_WITHOUT_LOCATOR_MARKER}）：未配置 locator，"
+                            "已禁止 page.keyboard.type 向当前焦点输入；"
+                            "如确需向当前焦点键入，请显式开启 "
+                            "allow_keyboard_without_locator"
+                        ),
+                        snapshot=None,
+                        value_length=0,
+                    )
+                logger.info(
+                    "[InputAction] 无 locator，按显式开关 "
+                    "allow_keyboard_without_locator=true 使用 page.keyboard.type 输入"
+                )
                 await self.page.keyboard.type(value)
 
             # 只对「非空输入」校验模型：空值往往用于清空控件，
             # 此时模型为空是预期结果，不应判失败。
             if model_locator is not None and value.strip():
                 model_snapshot = await _verify_model("输入后")
-                if model_snapshot is not None and not model_snapshot.ok:
-                    if model_snapshot.error:
-                        # 读取失败不等于「模型为空」，独立分类避免误导排障方向
-                        logger.warning(
-                            f"[InputAction] 编辑器模型读取失败"
-                            f"（editor_model_unavailable）: {model_snapshot.describe()}"
-                        )
-                        return _result(
-                            False,
-                            error=(
-                                f"编辑器模型读取失败（editor_model_unavailable）: "
-                                f"{model_snapshot.describe()}"
-                            ),
-                            snapshot=model_snapshot,
-                        )
-                    logs.append(
-                        "editor_model_empty：DOM 已有文本但编辑器内部模型为空，"
-                        "点击发布会被组件静默吞掉"
-                    )
+                if model_snapshot is not None and model_snapshot.error:
                     logger.warning(
-                        f"[InputAction] 编辑器内部模型为空（editor_model_empty）: "
+                        f"[InputAction] 编辑器模型读取失败"
+                        f"（{EDITOR_MODEL_UNAVAILABLE_MARKER}）: "
                         f"{model_snapshot.describe()}"
                     )
+                    model_ok_flag = False
+                    return _result(
+                        False,
+                        error=_model_unavailable_error(model_snapshot),
+                        snapshot=model_snapshot,
+                    )
+
+                problem = _model_problem(model_snapshot)
+                if problem is not None:
+                    if problem == EDITOR_MODEL_EMPTY_MARKER:
+                        logs.append(
+                            "editor_model_empty：DOM 已有文本但编辑器内部模型为空，"
+                            "点击发布会被组件静默吞掉"
+                        )
+                        logger.warning(
+                            f"[InputAction] 编辑器内部模型为空（{problem}）: "
+                            f"{model_snapshot.describe() if model_snapshot else ''}"
+                        )
+                    else:
+                        logs.append(
+                            "editor_model_mismatch：编辑器模型与期望文案不一致"
+                            "（可能残留旧草稿 / 输入未真正进入模型），"
+                            "点击发布会发出错误内容"
+                        )
+                        logger.warning(
+                            f"[InputAction] 编辑器模型与期望文案不一致"
+                            f"（{problem}）: {_mismatch_detail(model_snapshot)}"
+                        )
+
                     if validated_params.model_fallback and target is not None:
                         # 回退真实键盘输入：fill 只写 DOM，press_sequentially 会
                         # 逐个字符派发 keydown/keypress/input/keyup，编辑器模型
@@ -430,22 +518,35 @@ class InputAction(BaseAction[InputParams]):
                         # 部分编辑器在 input 事件里异步同步模型，留一个很短的观察窗
                         await asyncio.sleep(0.2)
                         model_snapshot = await _verify_model("键盘输入后")
-                    if model_snapshot is not None and model_snapshot.error:
+                        if model_snapshot is not None and model_snapshot.error:
+                            model_ok_flag = False
+                            return _result(
+                                False,
+                                error=_model_unavailable_error(model_snapshot),
+                                snapshot=model_snapshot,
+                            )
+                        problem = _model_problem(model_snapshot)
+
+                    if problem is not None:
+                        model_ok_flag = False
+                        if problem == EDITOR_MODEL_EMPTY_MARKER:
+                            return _result(
+                                False,
+                                error=(
+                                    f"编辑器模型为空（{EDITOR_MODEL_EMPTY_MARKER}）："
+                                    f"fill 与真实键盘输入后内部模型仍为空，"
+                                    f"禁止继续点击发布: "
+                                    f"{model_snapshot.describe() if model_snapshot else ''}"
+                                ),
+                                snapshot=model_snapshot,
+                            )
                         return _result(
                             False,
                             error=(
-                                f"编辑器模型读取失败（editor_model_unavailable）: "
-                                f"{model_snapshot.describe()}"
-                            ),
-                            snapshot=model_snapshot,
-                        )
-                    if model_snapshot is not None and not model_snapshot.ok:
-                        return _result(
-                            False,
-                            error=(
-                                f"编辑器模型为空（editor_model_empty）："
-                                f"fill 与真实键盘输入后内部模型仍为空，"
-                                f"禁止继续点击发布: {model_snapshot.describe()}"
+                                f"编辑器模型与期望文案不一致"
+                                f"（{EDITOR_MODEL_MISMATCH_MARKER}）："
+                                f"{_mismatch_detail(model_snapshot)}；"
+                                "禁止继续点击发布"
                             ),
                             snapshot=model_snapshot,
                         )
@@ -463,7 +564,10 @@ class InputAction(BaseAction[InputParams]):
                     model_value=_editor_model_value(model_snapshot),
                     model_nodes_count=_editor_model_nodes_count(model_snapshot),
                     model_fallback_used=fallback_used,
-                    model_error=_editor_model_error(model_snapshot) or str(e)[:200],
+                    model_error=_editor_model_error(
+                        model_snapshot, model_ok=False
+                    )
+                    or str(e)[:200],
                 ),
                 logs=logs,
                 execution_time=time.time() - start_time,

@@ -189,6 +189,140 @@ class TestInputAction:
         assert "Keyboard Input" in actual_value
 
     @pytest.mark.asyncio(loop_scope="session")
+    async def test_input_without_locator_blocked_by_default(self):
+        """无 locator 默认禁止 page.keyboard.type（避免按键落到错误元素）"""
+        from app.services.execution.actions.interaction import InputAction
+
+        await self.page.set_content(
+            "<html><body><input id='input' type='text'></body></html>"
+        )
+        await self.page.click("#input")
+
+        action = InputAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=InputParams(value="不应被输入"),
+        )
+
+        result = await action.execute()
+        assert not result.success
+        assert "input_without_locator_blocked" in (result.error or "")
+        assert await self.page.input_value("#input") == ""
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_input_without_locator_allowed_by_explicit_switch(self):
+        """显式开关 allow_keyboard_without_locator=true 才允许向当前焦点键入"""
+        from app.services.execution.actions.interaction import InputAction
+
+        await self.page.set_content(
+            "<html><body><input id='input' type='text'></body></html>"
+        )
+        await self.page.click("#input")
+
+        action = InputAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=InputParams(
+                value="允许输入", allow_keyboard_without_locator=True
+            ),
+        )
+
+        result = await action.execute()
+        assert result.success, result.error
+        assert await self.page.input_value("#input") == "允许输入"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_input_model_stale_text_fails_as_mismatch(self):
+        """编辑器模型残留旧草稿：非空但内容不一致必须判失败（不能误报成功）"""
+        from app.services.execution.actions.interaction import InputAction
+
+        await self.page.set_content(
+            """
+            <div id="host">
+              <div id="editor" contenteditable="true">旧草稿</div>
+            </div>
+            <script>
+              (() => {
+                const host = document.getElementById('host');
+                const editor = document.getElementById('editor');
+                // fill 不派发键盘事件：模拟「DOM 被覆盖但内部模型仍是旧草稿」
+                host.inputValue = '旧草稿';
+                host.nodes = [editor];
+              })();
+            </script>
+            """
+        )
+
+        action = InputAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=InputParams(
+                locator={"value": "#editor"},
+                value="新评论",
+                model_locator={"value": "#host"},
+                model_properties=["inputValue", "nodes"],
+                model_fallback=False,
+            ),
+        )
+
+        result = await action.execute()
+        assert not result.success
+        assert "editor_model_mismatch" in (result.error or "")
+        assert result.data.model_ok is False
+        assert result.data.model_value == "旧草稿"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_input_model_mismatch_recovers_with_keyboard_fallback(self):
+        """模型残留旧文本时，model_fallback 用真实键盘输入覆盖并重新校验"""
+        from app.services.execution.actions.interaction import InputAction
+
+        await self.page.set_content(
+            """
+            <div id="host">
+              <div id="editor" contenteditable="true">旧草稿</div>
+            </div>
+            <script>
+              (() => {
+                const host = document.getElementById('host');
+                const editor = document.getElementById('editor');
+                host.inputValue = '旧草稿';
+                host.nodes = [editor];
+                // 只有真实键盘事件才同步模型（fill 不会触发 keydown）
+                editor.addEventListener('keydown', () => {
+                  setTimeout(() => {
+                    host.inputValue = editor.textContent || '';
+                    host.nodes = (editor.textContent || '').trim() ? [editor] : [];
+                  }, 0);
+                });
+              })();
+            </script>
+            """
+        )
+
+        action = InputAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=InputParams(
+                locator={"value": "#editor"},
+                value="new comment",
+                model_locator={"value": "#host"},
+                model_properties=["inputValue", "nodes"],
+                model_fallback=True,
+                model_fallback_delay_ms=0,
+            ),
+        )
+
+        result = await action.execute()
+        assert result.success, result.error
+        assert result.data.model_ok is True
+        assert result.data.model_fallback_used is True
+        assert result.data.model_value == "new comment"
+
+    @pytest.mark.asyncio(loop_scope="session")
     async def test_input_with_clear(self):
         """测试输入（替换已有内容）"""
         from app.services.execution.actions.interaction import InputAction

@@ -38,7 +38,10 @@ class InputResult(SQLModel):
         ),
     )
     model_value: str = Field(
-        default="", description="编辑器模型值的可辨识预览（如 inputValue 前缀）"
+        default="",
+        description=(
+            "编辑器模型值（优先 inputValue 全文，最长 10000 字符；读不到全文时为预览）"
+        ),
     )
     model_nodes_count: int = Field(
         default=-1, description="编辑器模型 nodes 集合长度（未读取到时为 -1）"

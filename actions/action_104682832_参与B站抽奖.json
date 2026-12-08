@@ -12,7 +12,7 @@
   "id": 2,
   "action_id": 104682832,
   "name": "参与B站抽奖",
-  "version": "1.4.6",
+  "version": "1.4.7",
   "action_type": "COMPOSITE",
   "parameters_schema": [],
   "steps": [
@@ -24,7 +24,9 @@
       "action_type": "print",
       "input_vars": {
         "captcha_wait_done": false,
-        "captcha_abort": false
+        "captcha_abort": false,
+        "reply_not_sent_streak": 0,
+        "reply_circuit_open": false
       }
     },
     {
@@ -44,10 +46,24 @@
           {
             "params": {
               "state": "visible",
-              "timeout": 5000,
+              "timeout": 1500,
               "locator": {
                 "value": ".header-avatar-wrap"
-              }
+              },
+              "fallbacks": [
+                {
+                  "value": ".header-entry-avatar"
+                },
+                {
+                  "value": "bili-header .header-avatar-wrap"
+                },
+                {
+                  "value": ".header-avatar-wrap--container"
+                },
+                {
+                  "value": "bili-header .header-entry-avatar"
+                }
+              ]
             },
             "action_id": "wait",
             "action_type": "wait",
@@ -1559,7 +1575,8 @@
               "up_name": "",
               "dyn_content": "",
               "record_note": "",
-              "editor_clear_text": ""
+              "editor_clear_text": "",
+              "share_ok": false
             }
           },
           {
@@ -2665,7 +2682,10 @@
                       {
                         "params": {
                           "key": "Control+A",
-                          "timeout": 5000
+                          "timeout": 5000,
+                          "locator": {
+                            "value": ".brt-editor:visible"
+                          }
                         },
                         "action_id": "press",
                         "action_type": "press",
@@ -2674,7 +2694,10 @@
                       {
                         "params": {
                           "key": "Delete",
-                          "timeout": 5000
+                          "timeout": 5000,
+                          "locator": {
+                            "value": ".brt-editor:visible"
+                          }
                         },
                         "action_id": "press",
                         "action_type": "press",
@@ -2785,7 +2808,7 @@
                       },
                       {
                         "params": {
-                          "expression": "editor_text == comment_text and editor_model_ok == true",
+                          "expression": "normalize_text(editor_text) == normalize_text(comment_text) and editor_model_ok == true",
                           "TrueBranch": [
                             {
                               "params": {
@@ -2847,7 +2870,12 @@
                                 ],
                                 "captcha_locator": {
                                   "value": "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, .bili-wordverify-bg, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
-                                }
+                                },
+                                "failure_evidence": true,
+                                "evidence_max_items": 30,
+                                "failure_streak_var": "reply_not_sent_streak",
+                                "failure_streak_threshold": 3,
+                                "circuit_open_var": "reply_circuit_open"
                               },
                               "action_id": "wait_for_response",
                               "action_type": "wait_for_response",
@@ -2914,7 +2942,7 @@
                             },
                             {
                               "params": {
-                                "expression": "reply_ok == false and editor_after != ''",
+                                "expression": "reply_ok == false and editor_after != '' and reply_circuit_open == false",
                                 "TrueBranch": [
                                   {
                                     "params": {
@@ -2946,7 +2974,10 @@
                                   {
                                     "params": {
                                       "key": "Control+A",
-                                      "timeout": 5000
+                                      "timeout": 5000,
+                                      "locator": {
+                                        "value": ".brt-editor:visible"
+                                      }
                                     },
                                     "action_id": "press",
                                     "action_type": "press",
@@ -2955,7 +2986,10 @@
                                   {
                                     "params": {
                                       "key": "Delete",
-                                      "timeout": 5000
+                                      "timeout": 5000,
+                                      "locator": {
+                                        "value": ".brt-editor:visible"
+                                      }
                                     },
                                     "action_id": "press",
                                     "action_type": "press",
@@ -2974,7 +3008,11 @@
                                       "model_properties": [
                                         "inputValue",
                                         "nodes"
-                                      ]
+                                      ],
+                                      "locator": {
+                                        "value": ".brt-editor:visible"
+                                      },
+                                      "model_fallback": true
                                     },
                                     "action_id": "input",
                                     "action_type": "input",
@@ -3078,7 +3116,12 @@
                                       ],
                                       "captcha_locator": {
                                         "value": "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, .bili-wordverify-bg, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
-                                      }
+                                      },
+                                      "failure_evidence": true,
+                                      "evidence_max_items": 30,
+                                      "failure_streak_var": "reply_not_sent_streak",
+                                      "failure_streak_threshold": 3,
+                                      "circuit_open_var": "reply_circuit_open"
                                     },
                                     "action_id": "wait_for_response",
                                     "action_type": "wait_for_response",
@@ -3129,7 +3172,7 @@
                                   },
                                   {
                                     "params": {
-                                      "expression": "reply_ok == false and editor_after != ''",
+                                      "expression": "reply_ok == false and editor_after != '' and reply_circuit_open == false",
                                       "TrueBranch": [
                                         {
                                           "params": {
@@ -3205,7 +3248,8 @@
                                             "model_properties": [
                                               "inputValue",
                                               "nodes"
-                                            ]
+                                            ],
+                                            "model_fallback": true
                                           },
                                           "action_id": "input",
                                           "action_type": "input",
@@ -3309,7 +3353,12 @@
                                             ],
                                             "captcha_locator": {
                                               "value": "#bili-wordverify-box, .bili-wordverify-container, .bili-wordverify-wrapper, .bili-wordverify-bg, .geetest_holder, .geetest_panel, iframe[src*=\"geetest\"], iframe[src*=\"captcha\"]"
-                                            }
+                                            },
+                                            "failure_evidence": true,
+                                            "evidence_max_items": 30,
+                                            "failure_streak_var": "reply_not_sent_streak",
+                                            "failure_streak_threshold": 3,
+                                            "circuit_open_var": "reply_circuit_open"
                                           },
                                           "action_id": "wait_for_response",
                                           "action_type": "wait_for_response",
@@ -3363,6 +3412,66 @@
                                     },
                                     "action_id": "if_else",
                                     "action_type": "if_else",
+                                    "on_error": "continue"
+                                  }
+                                ],
+                                "FalseBranch": []
+                              },
+                              "action_id": "if_else",
+                              "action_type": "if_else",
+                              "on_error": "continue"
+                            },
+                            {
+                              "params": {
+                                "expression": "reply_ok == false and reply_circuit_open == true",
+                                "TrueBranch": [
+                                  {
+                                    "params": {
+                                      "message": "【第三方评论抽奖】连续 3 次点击发布后未发出 /x/v2/reply/add 请求（request_not_sent），已熔断本轮剩余评论尝试，不再对后续资源逐个重试：dynId={{oth_item.dynId}} 期望={{comment_text}}",
+                                      "log": {
+                                        "enabled": true,
+                                        "record_params": false,
+                                        "record_result": true,
+                                        "record_variables": false,
+                                        "only_on_error": false,
+                                        "max_payload_length": 4000
+                                      }
+                                    },
+                                    "action_id": "print",
+                                    "action_type": "print",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "success": false,
+                                      "resource_id": "{{oth_item.dynId}}",
+                                      "resource_type": "bili_lottery_others",
+                                      "status": "failed",
+                                      "fail_reason": "request_not_sent_circuit_open：连续 3 次评论请求未发出，已熔断本轮剩余评论"
+                                    },
+                                    "action_id": "mark_resource_result",
+                                    "action_type": "mark_resource_result",
+                                    "on_error": "continue",
+                                    "input_vars": {
+                                      "skip_reason": "request_not_sent_circuit_open",
+                                      "record_note": "failed：连续 3 次评论请求未发出（request_not_sent），已熔断本轮剩余评论尝试"
+                                    }
+                                  },
+                                  {
+                                    "params": {
+                                      "level": 3,
+                                      "title": "B站评论接口连续未发出请求：已熔断本轮评论尝试",
+                                      "content": "工作流「参与B站抽奖」连续 3 次点击发布评论后未发出 /x/v2/reply/add 请求（request_not_sent）。动态：{{oth_item.dynamicUrl}}；dynId：{{oth_item.dynId}}；评论：{{comment_text}}；处理：已熔断本轮剩余评论尝试并记录 failed，请检查账号风控 / 页面版本 / 请求是否被前端拦截后人工确认。",
+                                      "channel": "both",
+                                      "push_config": {
+                                        "pushme_key": "{{captcha_pushme_key}}",
+                                        "pushme_url": "{{captcha_pushme_url}}"
+                                      },
+                                      "dedupe_key": "bili_reply_circuit_{{run_id}}",
+                                      "once_per_day": false
+                                    },
+                                    "action_id": "notify",
+                                    "action_type": "notify",
                                     "on_error": "continue"
                                   }
                                 ],
@@ -3430,7 +3539,7 @@
                             },
                             {
                               "params": {
-                                "expression": "self_nickname != '' and (self_nickname in latest_comment_users_text or '\"code\":12051' in reply_body)",
+                                "expression": "self_nickname != '' and (self_nickname in latest_comment_users_text or '\"code\":12051' in reply_body) and reply_circuit_open == false",
                                 "TrueBranch": [],
                                 "FalseBranch": [
                                   {
@@ -3602,7 +3711,7 @@
                             },
                             {
                               "params": {
-                                "expression": "self_nickname != '' and (self_nickname in latest_comment_users_text or '\"code\":12051' in reply_body)",
+                                "expression": "self_nickname != '' and (self_nickname in latest_comment_users_text or '\"code\":12051' in reply_body) and reply_circuit_open == false",
                                 "TrueBranch": [
                                   {
                                     "params": {
@@ -3651,6 +3760,29 @@
                                   },
                                   {
                                     "params": {
+                                      "locator": {
+                                        "value": ".bili-dyn-share-publishing__action"
+                                      },
+                                      "kind": "enabled",
+                                      "missing": "ignore",
+                                      "timeout": 0
+                                    },
+                                    "action_id": "element_state",
+                                    "action_type": "element_state",
+                                    "output_vars": [
+                                      "share_action_enabled"
+                                    ],
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "timeout": 300
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait"
+                                  },
+                                  {
+                                    "params": {
                                       "url_pattern": "**/x/dynamic/feed/create/dyn**",
                                       "pattern_type": "glob",
                                       "method": "POST",
@@ -3658,7 +3790,7 @@
                                       "trigger_locator": {
                                         "value": ".bili-dyn-share-publishing__action"
                                       },
-                                      "trigger_timeout": 8000,
+                                      "trigger_timeout": 12000,
                                       "timeout": 8000,
                                       "trigger_retries": 1,
                                       "trigger_retry_interval": 2000
@@ -3680,7 +3812,7 @@
                                   {
                                     "params": {
                                       "state": "visible",
-                                      "timeout": 30000,
+                                      "timeout": 15000,
                                       "locator": {
                                         "value": ".bili-dyn-share-succ-tip__btn"
                                       }
@@ -3690,6 +3822,173 @@
                                     "output_vars": [
                                       "share_ok"
                                     ]
+                                  },
+                                  {
+                                    "params": {
+                                      "expression": "share_ok == false and fwd_ok == false",
+                                      "TrueBranch": [
+                                        {
+                                          "params": {
+                                            "message": "【第三方评论抽奖】未检测到分享成功提示（share_ok=false fwd_ok=false），记录并重试一次转发：dynId={{oth_item.dynId}}",
+                                            "log": {
+                                              "enabled": true,
+                                              "record_params": false,
+                                              "record_result": true,
+                                              "record_variables": false,
+                                              "only_on_error": false,
+                                              "max_payload_length": 4000
+                                            }
+                                          },
+                                          "action_id": "print",
+                                          "action_type": "print",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".bili-dyn-share-publishing__action"
+                                            },
+                                            "kind": "visible",
+                                            "missing": "ignore",
+                                            "timeout": 0
+                                          },
+                                          "action_id": "element_state",
+                                          "action_type": "element_state",
+                                          "output_vars": [
+                                            "share_panel_open"
+                                          ],
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "expression": "share_panel_open == false",
+                                            "TrueBranch": [
+                                              {
+                                                "params": {
+                                                  "state": "visible",
+                                                  "timeout": 8000,
+                                                  "locator": {
+                                                    "value": ".side-toolbar__action.forward"
+                                                  }
+                                                },
+                                                "action_id": "wait",
+                                                "action_type": "wait",
+                                                "on_error": "continue"
+                                              },
+                                              {
+                                                "retry": 1,
+                                                "params": {
+                                                  "timeout": 5000,
+                                                  "locator": {
+                                                    "value": ".side-toolbar__action.forward"
+                                                  }
+                                                },
+                                                "action_id": "click",
+                                                "action_type": "click",
+                                                "on_error": "continue"
+                                              },
+                                              {
+                                                "params": {
+                                                  "locator": {
+                                                    "value": ".bili-dyn-share-publishing__action"
+                                                  },
+                                                  "timeout": 5000
+                                                },
+                                                "action_id": "scroll",
+                                                "action_type": "scroll",
+                                                "on_error": "continue"
+                                              },
+                                              {
+                                                "params": {
+                                                  "state": "visible",
+                                                  "locator": {
+                                                    "value": ".bili-dyn-share-publishing__action"
+                                                  },
+                                                  "timeout": 8000
+                                                },
+                                                "action_id": "wait",
+                                                "action_type": "wait",
+                                                "on_error": "continue"
+                                              }
+                                            ],
+                                            "FalseBranch": []
+                                          },
+                                          "action_id": "if_else",
+                                          "action_type": "if_else",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "locator": {
+                                              "value": ".bili-dyn-share-publishing__action"
+                                            },
+                                            "kind": "enabled",
+                                            "missing": "ignore",
+                                            "timeout": 0
+                                          },
+                                          "action_id": "element_state",
+                                          "action_type": "element_state",
+                                          "output_vars": [
+                                            "share_action_enabled"
+                                          ],
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
+                                            "timeout": 500
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait"
+                                        },
+                                        {
+                                          "params": {
+                                            "url_pattern": "**/x/dynamic/feed/create/dyn**",
+                                            "pattern_type": "glob",
+                                            "method": "POST",
+                                            "include_body": true,
+                                            "trigger_locator": {
+                                              "value": ".bili-dyn-share-publishing__action"
+                                            },
+                                            "trigger_timeout": 12000,
+                                            "timeout": 8000,
+                                            "trigger_retries": 1,
+                                            "trigger_retry_interval": 2000
+                                          },
+                                          "action_id": "wait_for_response",
+                                          "action_type": "wait_for_response",
+                                          "on_error": "continue",
+                                          "input_vars": {
+                                            "fwd_ok": false,
+                                            "action_forward": "已转发"
+                                          },
+                                          "output_vars": [
+                                            "fwd_status",
+                                            "fwd_ok",
+                                            "fwd_url",
+                                            "fwd_body"
+                                          ]
+                                        },
+                                        {
+                                          "params": {
+                                            "state": "visible",
+                                            "timeout": 15000,
+                                            "locator": {
+                                              "value": ".bili-dyn-share-succ-tip__btn"
+                                            }
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "output_vars": [
+                                            "share_ok"
+                                          ],
+                                          "on_error": "continue"
+                                        }
+                                      ],
+                                      "FalseBranch": []
+                                    },
+                                    "action_id": "if_else",
+                                    "action_type": "if_else",
+                                    "on_error": "continue"
                                   },
                                   {
                                     "params": {
@@ -3810,13 +4109,13 @@
                                             "resource_id": "{{oth_item.dynId}}",
                                             "resource_type": "bili_lottery_others",
                                             "status": "failed",
-                                            "fail_reason": "未检测到分享成功提示，转发可能未生效"
+                                            "fail_reason": "forward_unconfirmed：分享成功提示未出现（已自动重试 1 次），转发可能未生效"
                                           },
                                           "action_id": "mark_resource_result",
                                           "action_type": "mark_resource_result",
                                           "input_vars": {
                                             "skip_reason": "转发未确认",
-                                            "record_note": "failed：转发后 30s 内未出现「分享成功」提示，转发可能未生效"
+                                            "record_note": "failed：转发后未出现分享成功提示（已自动重试 1 次），转发可能未生效"
                                           }
                                         }
                                       ]
@@ -3861,7 +4160,7 @@
                                   },
                                   {
                                     "params": {
-                                      "expression": "captcha_shown == true",
+                                      "expression": "captcha_shown == true and reply_circuit_open == false",
                                       "TrueBranch": [
                                         {
                                           "params": {
@@ -4063,7 +4362,7 @@
                                   },
                                   {
                                     "params": {
-                                      "expression": "captcha_shown == false and comment_text != ''",
+                                      "expression": "captcha_shown == false and comment_text != '' and reply_circuit_open == false",
                                       "TrueBranch": [
                                         {
                                           "params": {
@@ -4071,18 +4370,44 @@
                                             "TrueBranch": [
                                               {
                                                 "params": {
-                                                  "success": false,
-                                                  "resource_id": "{{oth_item.dynId}}",
-                                                  "resource_type": "bili_lottery_others",
-                                                  "status": "failed",
-                                                  "fail_reason": "评论未提交成功(本轮重试 2 次仍未发出评论请求)，下一轮重试"
+                                                  "expression": "reply_not_sent_streak >= 1",
+                                                  "TrueBranch": [
+                                                    {
+                                                      "params": {
+                                                        "success": false,
+                                                        "resource_id": "{{oth_item.dynId}}",
+                                                        "resource_type": "bili_lottery_others",
+                                                        "status": "failed",
+                                                        "fail_reason": "request_not_sent：点击发布后未发出 /x/v2/reply/add 请求（连续 {{reply_not_sent_streak}} 次），本轮重试 2 次仍未发出，下一轮重试"
+                                                      },
+                                                      "action_id": "mark_resource_result",
+                                                      "action_type": "mark_resource_result",
+                                                      "input_vars": {
+                                                        "skip_reason": "request_not_sent",
+                                                        "record_note": "failed：点击发布后未发出评论请求（request_not_sent），本轮重试 2 次仍未发出，下一轮重试"
+                                                      }
+                                                    }
+                                                  ],
+                                                  "FalseBranch": [
+                                                    {
+                                                      "params": {
+                                                        "success": false,
+                                                        "resource_id": "{{oth_item.dynId}}",
+                                                        "resource_type": "bili_lottery_others",
+                                                        "status": "failed",
+                                                        "fail_reason": "评论未提交成功(本轮重试 2 次仍未发出评论请求)，下一轮重试"
+                                                      },
+                                                      "action_id": "mark_resource_result",
+                                                      "action_type": "mark_resource_result",
+                                                      "input_vars": {
+                                                        "skip_reason": "评论未提交成功",
+                                                        "record_note": "failed：发布后输入框仍保留评论文本，本轮已重新键入/刷新页面重试 2 次仍未发出评论请求，下一轮重试"
+                                                      }
+                                                    }
+                                                  ]
                                                 },
-                                                "action_id": "mark_resource_result",
-                                                "action_type": "mark_resource_result",
-                                                "input_vars": {
-                                                  "skip_reason": "评论未提交成功",
-                                                  "record_note": "failed：发布后输入框仍保留评论文本，本轮已重新键入/刷新页面重试 2 次仍未发出评论请求，下一轮重试"
-                                                }
+                                                "action_id": "if_else",
+                                                "action_type": "if_else"
                                               }
                                             ],
                                             "FalseBranch": [
@@ -4148,7 +4473,10 @@
                             {
                               "params": {
                                 "key": "Control+A",
-                                "timeout": 5000
+                                "timeout": 5000,
+                                "locator": {
+                                  "value": ".brt-editor:visible"
+                                }
                               },
                               "action_id": "press",
                               "action_type": "press",
@@ -4157,7 +4485,10 @@
                             {
                               "params": {
                                 "key": "Delete",
-                                "timeout": 5000
+                                "timeout": 5000,
+                                "locator": {
+                                  "value": ".brt-editor:visible"
+                                }
                               },
                               "action_id": "press",
                               "action_type": "press",
@@ -4186,7 +4517,8 @@
                                 "model_properties": [
                                   "inputValue",
                                   "nodes"
-                                ]
+                                ],
+                                "model_fallback": true
                               },
                               "action_id": "input",
                               "action_type": "input",
@@ -4217,7 +4549,7 @@
                             },
                             {
                               "params": {
-                                "expression": "editor_text == comment_text",
+                                "expression": "normalize_text(editor_text) == normalize_text(comment_text)",
                                 "TrueBranch": [],
                                 "FalseBranch": [
                                   {
@@ -4242,13 +4574,13 @@
                                       "resource_id": "{{oth_item.dynId}}",
                                       "resource_type": "bili_lottery_others",
                                       "status": "failed",
-                                      "fail_reason": "评论输入框内容与预期不一致，本轮不发布，下一轮重试"
+                                      "fail_reason": "editor_text_mismatch：重填后评论输入仍与期望文案不一致，本轮不发布，下一轮重试"
                                     },
                                     "action_id": "mark_resource_result",
                                     "action_type": "mark_resource_result",
                                     "input_vars": {
-                                      "skip_reason": "评论输入框内容与预期不一致，本轮不发布",
-                                      "record_note": "failed：评论输入框内容与预期不一致，本轮不发布，下一轮重试"
+                                      "skip_reason": "editor_text_mismatch",
+                                      "record_note": "failed：重填后评论输入仍与期望文案不一致，本轮不发布，下一轮重试"
                                     }
                                   }
                                 ]
@@ -4361,6 +4693,14 @@
               "logic": "AND",
               "condition": {
                 "field": "captcha_abort",
+                "condition_value": true,
+                "condition_value_type": "BOOLEAN"
+              }
+            },
+            {
+              "logic": "AND",
+              "condition": {
+                "field": "reply_circuit_open",
                 "condition_value": true,
                 "condition_value_type": "BOOLEAN"
               }

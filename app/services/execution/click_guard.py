@@ -844,6 +844,10 @@ _EDITOR_MODEL_READ_TIMEOUT_SECONDS: float = 3.0
 #: 单条模型属性预览的字符上限：模型值可能是一整段评论正文，日志只留可辨识前缀。
 _EDITOR_MODEL_PREVIEW_CHARS = 120
 
+#: 模型全文的字符上限：输入类动作需要拿全文与期望值做等价比较；
+#: 上限与 InputParams.value 的 max_length（10000）同量级，避免无界传输。
+_EDITOR_MODEL_TEXT_CHARS = 10000
+
 #: 编辑器模型只读脚本（站点无关）：按调用方给的属性名读取组件内部状态。
 #:
 #: 为什么需要它：fill() 只保证把文本写进 DOM，富文本 / Web Component 编辑器
@@ -856,6 +860,10 @@ _EDITOR_MODEL_SCRIPT = (
   const clip = (value, limit) => {
     const text = value == null ? '' : String(value);
     return text.length > limit ? text.slice(0, limit) + '…' : text;
+  };
+  const full = (value, limit) => {
+    const text = value == null ? '' : String(value);
+    return text.length > limit ? text.slice(0, limit) : text;
   };
   const describe = (name) => {
     let value;
@@ -873,6 +881,7 @@ _EDITOR_MODEL_SCRIPT = (
         type: 'string',
         length: value.length,
         preview: clip(value, 120),
+        text: full(value, 10000),
       };
     }
     // NodeList / HTMLCollection / 数组：长度就是「是否有内容」的直接信号
@@ -892,6 +901,7 @@ _EDITOR_MODEL_SCRIPT = (
         type: Array.isArray(value) ? 'array' : 'collection',
         length: value.length,
         preview: clip(parts.join(''), 120),
+        text: full(parts.join(''), 10000),
       };
     }
     if (typeof value === 'object') {
@@ -906,6 +916,7 @@ _EDITOR_MODEL_SCRIPT = (
         type: 'object',
         length: text ? String(text).length : null,
         preview: clip(text, 120),
+        text: full(text, 10000),
       };
     }
     return { name: name, type: typeof value, preview: clip(value, 120) };
@@ -925,6 +936,9 @@ class EditorModelEntry:
     length: int | None = None
     non_empty: bool | None = None
     error: str | None = None
+    #: 模型全文（字符串属性 / 集合拼接文本，由 JS 侧限制长度）。
+    #: 仅用于输入动作做「与期望值一致」的等价比较；日志仍只用 preview。
+    text: str = ""
 
     def describe(self) -> str:
         if self.error:
@@ -971,10 +985,15 @@ class EditorModelSnapshot:
             except (TypeError, ValueError):
                 length = None
             preview = str(item.get("preview") or "")[:_EDITOR_MODEL_PREVIEW_CHARS]
+            text = str(item.get("text") or "")[:_EDITOR_MODEL_TEXT_CHARS]
             non_empty = length > 0 if length is not None else bool(preview.strip())
             entries.append(
                 EditorModelEntry(
-                    name=name, preview=preview, length=length, non_empty=non_empty
+                    name=name,
+                    preview=preview,
+                    length=length,
+                    non_empty=non_empty,
+                    text=text,
                 )
             )
         # 非空判定：优先看 inputValue（编辑器文本模型的主字段）。
@@ -1003,6 +1022,23 @@ class EditorModelSnapshot:
         for item in self.entries:
             if item.name == name:
                 return item
+        return None
+
+    @property
+    def primary_text(self) -> str | None:
+        """编辑器文本模型的全文（优先 inputValue）。
+
+        ``None`` 表示没有可用的字符串全文（例如只读到了 nodes 集合），
+        调用方应退化为「非空」校验，不能把 None 当成「内容为空」。
+        """
+        primary = self.entry("inputValue")
+        if primary is not None and primary.error is None:
+            # inputValue 是主字段：即使为空也必须返回空串（不能退到 nodes，
+            # 否则「模型为空但 nodes 有占位内容」会被误当成有文本）。
+            return primary.text
+        for item in self.entries:
+            if item.error is None and item.text:
+                return item.text
         return None
 
     def describe(self) -> str:

@@ -15,12 +15,14 @@ import json
 import re
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
 from playwright._impl._errors import Error as PlaywrightError
 from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 
+from app.config import CONF
 from app.models.database.workflow.models import BuiltinActionType
 from app.models.execution.action_params import WaitForResponseParams, WaitForResponseResult
 from app.models.execution.enums import (
@@ -83,6 +85,7 @@ _TRACE_MAX_LINES = 5
 #: 失败分类稳定标记（error / logs 里可直接检索）
 REQUEST_NOT_SENT_MARKER = "request_not_sent"
 REQUEST_SENT_NO_RESPONSE_MARKER = "request_sent_no_response"
+REQUEST_CIRCUIT_OPEN_MARKER = "request_not_sent_circuit_open"
 CAPTCHA_REQUIRED_MARKER = "captcha_required"
 EDITOR_MODEL_EMPTY_MARKER = "editor_model_empty"
 EDITOR_MODEL_UNAVAILABLE_MARKER = "editor_model_unavailable"
@@ -164,6 +167,68 @@ _ELEMENT_DIAGNOSTIC_TEMPLATE = (
 )
 
 _ELEMENT_DIAGNOSTIC_SCRIPT = _ELEMENT_DIAGNOSTIC_TEMPLATE
+
+#: 失败取证：截图保存的 in-page 上限（秒）
+_EVIDENCE_SCREENSHOT_TIMEOUT_SECONDS: float = 5.0
+
+#: 失败取证：读取 document.activeElement 的上限（秒）
+_EVIDENCE_EVALUATE_TIMEOUT_SECONDS: float = 2.0
+
+#: 失败取证：console / pageerror 单条文本上限
+_EVIDENCE_TEXT_CHARS = 300
+
+#: 失败取证：activeElement 摘要脚本（站点无关，只读）
+_ACTIVE_ELEMENT_SCRIPT = r"""
+() => {
+  const clip = (value, limit) => {
+    const text = value == null ? '' : String(value);
+    return text.length > limit ? text.slice(0, limit) + '…' : text;
+  };
+  const el = document.activeElement;
+  if (!el) {
+    return { found: false };
+  }
+  const path = [];
+  let node = el;
+  for (let i = 0; i < 5 && node; i += 1) {
+    let part = (node.tagName || '').toLowerCase();
+    if (node.id) {
+      part += '#' + node.id;
+    } else if (typeof node.className === 'string' && node.className.trim()) {
+      part += '.' + node.className.trim().split(/\s+/).slice(0, 3).join('.');
+    }
+    path.push(part);
+    node = node.parentElement;
+  }
+  const attr = (name) => {
+    try {
+      return el.getAttribute ? (el.getAttribute(name) || '') : '';
+    } catch (error) {
+      return '';
+    }
+  };
+  let text = '';
+  try {
+    text = el.value != null ? el.value : (el.innerText || el.textContent || '');
+  } catch (error) {
+    text = '';
+  }
+  return {
+    found: true,
+    tag: el.tagName || '',
+    id: el.id ? '#' + el.id : '',
+    cls: typeof el.className === 'string'
+      ? clip(el.className.trim().replace(/\s+/g, '.'), 160)
+      : '',
+    type: attr('type'),
+    placeholder: attr('placeholder'),
+    role: attr('role'),
+    contentEditable: el.isContentEditable === true,
+    text: clip(text, 160),
+    path: path.join(' < '),
+  };
+}
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,11 +435,22 @@ class _RequestTrace:
     用途：`expect_response` 超时后，区分「点击后请求根本没发出」与
     「请求已发出但没收到响应」。两者都长成超时，但排障方向完全不同：
     前者是点击 / 前端状态问题，后者是网络 / 服务端 / 风控拦截问题。
+
+    ``failure_evidence=true`` 时额外记录**全量**请求 / 请求失败与
+    console / pageerror（均有条数上限），用于回答「点击后页面到底发了什么」。
     """
 
     requests: list[dict[str, Any]] = field(default_factory=list)
     failures: list[dict[str, Any]] = field(default_factory=list)
     responses: list[dict[str, Any]] = field(default_factory=list)
+    all_requests: list[dict[str, Any]] = field(default_factory=list)
+    all_failures: list[dict[str, Any]] = field(default_factory=list)
+    console: list[dict[str, Any]] = field(default_factory=list)
+    page_errors: list[str] = field(default_factory=list)
+    all_requests_dropped: int = 0
+    all_failures_dropped: int = 0
+    console_dropped: int = 0
+    page_errors_dropped: int = 0
 
     @property
     def sent(self) -> bool:
@@ -389,6 +465,69 @@ class _RequestTrace:
             if self.sent
             else REQUEST_NOT_SENT_MARKER
         )
+
+    def add_all_request(
+        self,
+        *,
+        method: str,
+        url: str,
+        resource_type: str,
+        matched: bool,
+        max_items: int,
+    ) -> None:
+        """记录全量请求（有界；超出只累加丢弃计数）。"""
+        if len(self.all_requests) >= max_items:
+            self.all_requests_dropped += 1
+            return
+        self.all_requests.append(
+            {
+                "method": method,
+                "url": _clip_trace(url, _TRACE_URL_CHARS),
+                "resource_type": resource_type,
+                "matched": matched,
+            }
+        )
+
+    def add_all_failure(
+        self,
+        *,
+        method: str,
+        url: str,
+        failure: str,
+        matched: bool,
+        max_items: int,
+    ) -> None:
+        """记录全量请求失败（有界）。"""
+        if len(self.all_failures) >= max_items:
+            self.all_failures_dropped += 1
+            return
+        self.all_failures.append(
+            {
+                "method": method,
+                "url": _clip_trace(url, _TRACE_URL_CHARS),
+                "failure": _clip_trace(failure, _TRACE_REASON_CHARS),
+                "matched": matched,
+            }
+        )
+
+    def add_console(self, *, message_type: str, text: str, max_items: int) -> None:
+        """记录 console 消息（有界）。"""
+        if len(self.console) >= max_items:
+            self.console_dropped += 1
+            return
+        self.console.append(
+            {
+                "type": message_type,
+                "text": _clip_trace(text, _EVIDENCE_TEXT_CHARS),
+            }
+        )
+
+    def add_page_error(self, text: str, *, max_items: int) -> None:
+        """记录 pageerror（有界）。"""
+        if len(self.page_errors) >= max_items:
+            self.page_errors_dropped += 1
+            return
+        self.page_errors.append(_clip_trace(text, _EVIDENCE_TEXT_CHARS))
 
     def describe_lines(self) -> list[str]:
         """单行观测摘要 + 有界的请求 / 失败 / 响应明细。"""
@@ -421,6 +560,51 @@ class _RequestTrace:
             )
         return lines
 
+    def describe_evidence_lines(self, max_items: int) -> list[str]:
+        """全量请求 / console / pageerror 的失败取证摘要（每类都有条数上限）。"""
+        lines: list[str] = [
+            f"失败取证-全量请求: 共 {len(self.all_requests) + self.all_requests_dropped} 条"
+            f"（展示前 {min(len(self.all_requests), max_items)} 条）"
+        ]
+        for item in self.all_requests[:max_items]:
+            marker = "匹配" if item["matched"] else "非匹配"
+            lines.append(
+                f"  请求[{marker}]: {item['method']} {item['url']} "
+                f"resource_type={item['resource_type']}"
+            )
+        if self.all_requests_dropped:
+            lines.append(f"  其余 {self.all_requests_dropped} 条请求已省略")
+        if self.all_failures:
+            lines.append(
+                f"失败取证-请求失败: 共 "
+                f"{len(self.all_failures) + self.all_failures_dropped} 条"
+            )
+            for item in self.all_failures[:max_items]:
+                marker = "匹配" if item["matched"] else "非匹配"
+                lines.append(
+                    f"  请求失败[{marker}]: {item['method']} {item['url']} "
+                    f"reason={item['failure']}"
+                )
+            if self.all_failures_dropped:
+                lines.append(f"  其余 {self.all_failures_dropped} 条请求失败已省略")
+        lines.append(
+            f"失败取证-console: 共 {len(self.console) + self.console_dropped} 条"
+        )
+        for item in self.console[-20:]:
+            lines.append(f"  console[{item['type']}]: {item['text']}")
+        if self.console_dropped:
+            lines.append(f"  其余 {self.console_dropped} 条 console 已省略")
+        if self.page_errors:
+            lines.append(
+                f"失败取证-pageerror: 共 "
+                f"{len(self.page_errors) + self.page_errors_dropped} 条"
+            )
+            for text in self.page_errors[-10:]:
+                lines.append(f"  pageerror: {text}")
+            if self.page_errors_dropped:
+                lines.append(f"  其余 {self.page_errors_dropped} 条 pageerror 已省略")
+        return lines
+
 
 def _request_matches(request, matcher: re.Pattern[str], expected_method: str | None) -> bool:
     """请求是否命中 url_pattern + method（与响应匹配口径保持一致）。"""
@@ -439,34 +623,61 @@ def _attach_request_trace(
     matcher: re.Pattern[str],
     expected_method: str | None,
     trace: _RequestTrace,
+    *,
+    trace_all: bool = False,
+    max_items: int = 30,
 ) -> list[tuple[str, Any]]:
-    """在点击前注册请求 / 请求失败 / 响应监听，返回可移除的 (事件, handler) 列表。"""
+    """在点击前注册请求 / 请求失败 / 响应监听，返回可移除的 (事件, handler) 列表。
+
+    ``trace_all=true`` 时同时记录**全量**请求与请求失败（不只匹配 pattern），
+    用于失败取证；条数由 ``max_items`` 限制，避免页面轮询把日志撑爆。
+    """
 
     def on_request(request) -> None:
-        if not _request_matches(request, matcher, expected_method):
-            return
+        matched = _request_matches(request, matcher, expected_method)
         try:
             resource_type = str(request.resource_type or "")
         except Exception:  # noqa: BLE001
             resource_type = ""
+        method = str(request.method).upper()
+        if trace_all:
+            trace.add_all_request(
+                method=method,
+                url=request.url,
+                resource_type=resource_type,
+                matched=matched,
+                max_items=max_items,
+            )
+        if not matched:
+            return
         trace.requests.append(
             {
-                "method": str(request.method).upper(),
+                "method": method,
                 "url": _clip_trace(request.url, _TRACE_URL_CHARS),
                 "resource_type": resource_type,
             }
         )
 
     def on_request_failed(request) -> None:
-        if not _request_matches(request, matcher, expected_method):
-            return
+        matched = _request_matches(request, matcher, expected_method)
         try:
             failure = _clip_trace(request.failure, _TRACE_REASON_CHARS)
         except Exception as exc:  # noqa: BLE001
             failure = f"<读取失败: {_clip_trace(exc, 120)}>"
+        method = str(request.method).upper()
+        if trace_all:
+            trace.add_all_failure(
+                method=method,
+                url=request.url,
+                failure=failure or "unknown",
+                matched=matched,
+                max_items=max_items,
+            )
+        if not matched:
+            return
         trace.failures.append(
             {
-                "method": str(request.method).upper(),
+                "method": method,
                 "url": _clip_trace(request.url, _TRACE_URL_CHARS),
                 "failure": failure or "unknown",
             }
@@ -506,6 +717,33 @@ def _detach_request_trace(page, handlers: list[tuple[str, Any]]) -> None:
     for event_name, handler in handlers:
         with contextlib.suppress(Exception):
             page.remove_listener(event_name, handler)
+
+
+def _attach_page_diagnostics(
+    page, trace: _RequestTrace, *, max_items: int = 30
+) -> list[tuple[str, Any]]:
+    """注册 console / pageerror 监听（仅失败取证时使用，返回可移除的 handler 列表）。"""
+
+    def on_console(message) -> None:
+        try:
+            message_type = str(message.type)
+            text = str(message.text)
+        except Exception:  # noqa: BLE001 - 纯诊断
+            return
+        trace.add_console(
+            message_type=message_type, text=text, max_items=max_items
+        )
+
+    def on_page_error(error) -> None:
+        trace.add_page_error(str(error), max_items=max_items)
+
+    handlers: list[tuple[str, Any]] = [
+        ("console", on_console),
+        ("pageerror", on_page_error),
+    ]
+    for event_name, handler in handlers:
+        page.on(event_name, handler)
+    return handlers
 
 
 def _extract_business_code(response_text: str) -> tuple[int | None, str]:
@@ -671,6 +909,124 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             return None
         return outcome
 
+    def _circuit_already_open(self, params: WaitForResponseParams) -> bool:
+        """熔断状态是否已打开（未配置阈值 / 变量时恒为 false）。"""
+        circuit_var = (params.circuit_open_var or "").strip()
+        if not circuit_var or int(params.failure_streak_threshold or 0) <= 0:
+            return False
+        return bool(self.variables.get(circuit_var))
+
+    def _record_failure_outcome(
+        self, params: WaitForResponseParams, *, request_not_sent: bool
+    ) -> tuple[int, bool]:
+        """更新「连续 request_not_sent」计数，返回 (当前连续次数, 是否刚触发熔断)。
+
+        计数写在 ``failure_streak_var`` 指向的共享变量里：成功或其它失败类型清零，
+        request_not_sent 累加；达到阈值时把 ``circuit_open_var`` 置为 true。
+        这是通用机制，不含任何站点 / 业务判断。
+        """
+        streak_var = (params.failure_streak_var or "").strip()
+        if not streak_var:
+            return 0, False
+        if not request_not_sent:
+            self.variables[streak_var] = 0
+            return 0, False
+        try:
+            streak = int(self.variables.get(streak_var, 0) or 0) + 1
+        except (TypeError, ValueError):
+            streak = 1
+        self.variables[streak_var] = streak
+        threshold = int(params.failure_streak_threshold or 0)
+        circuit_var = (params.circuit_open_var or "").strip()
+        opened = bool(circuit_var and threshold > 0 and streak >= threshold)
+        if opened:
+            self.variables[circuit_var] = True
+            logger.warning(
+                f"[WaitForResponseAction] 连续 {streak} 次 request_not_sent，"
+                f"达到阈值 {threshold}，已置熔断标记 {circuit_var}=true"
+            )
+        return streak, opened
+
+    async def _active_element_line(self) -> str:
+        """读取 document.activeElement 摘要（只读、有界；失败降级为一行）。"""
+        try:
+            task = asyncio.ensure_future(self.page.evaluate(_ACTIVE_ELEMENT_SCRIPT))
+            if not await wait_bounded(task, _EVIDENCE_EVALUATE_TIMEOUT_SECONDS):
+                return "失败取证-activeElement: <读取超时>"
+            raw = await task
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 纯诊断
+            return f"失败取证-activeElement: <读取失败: {_clip_trace(exc, 120)}>"
+        if not isinstance(raw, dict) or not raw.get("found"):
+            return "失败取证-activeElement: <无焦点元素>"
+        text = str(raw.get("text") or "")
+        return (
+            "失败取证-activeElement: "
+            f"tag={raw.get('tag') or ''} id={raw.get('id') or ''} "
+            f"class={raw.get('cls') or ''} type={raw.get('type') or ''} "
+            f"placeholder={raw.get('placeholder') or ''} "
+            f"role={raw.get('role') or ''} "
+            f"contentEditable={raw.get('contentEditable')} "
+            f"text={text!r} path={raw.get('path') or ''}"
+        )
+
+    async def _save_failure_screenshot(self, params: WaitForResponseParams) -> str:
+        """失败截图落盘（有界；任何异常都降级为一行日志，不影响原失败结果）。"""
+        try:
+            task = asyncio.ensure_future(self.page.screenshot(type="png"))
+            if not await wait_bounded(task, _EVIDENCE_SCREENSHOT_TIMEOUT_SECONDS):
+                return "失败取证-截图: <截图超时>"
+            image = await task
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 纯诊断
+            return f"失败取证-截图: <截图失败: {_clip_trace(exc, 160)}>"
+        if not image:
+            return "失败取证-截图: <空截图>"
+        try:
+            raw_dir = (params.evidence_dir or "").strip()
+            directory = (
+                Path(raw_dir).expanduser()
+                if raw_dir
+                else Path(CONF.Path.logs) / "wait_for_response_evidence"
+            )
+            directory.mkdir(parents=True, exist_ok=True)
+            execution_id = str(self.exec_meta.get("execution_id") or "single")
+            safe_run = re.sub(r"[^\w.-]", "_", execution_id)[:80] or "single"
+            path = directory / (
+                f"wait_for_response_{safe_run}_{int(time.time() * 1000)}.png"
+            )
+            path.write_bytes(image)
+        except Exception as exc:  # noqa: BLE001 - 纯诊断
+            return f"失败取证-截图: <保存失败: {_clip_trace(exc, 160)}>"
+        return f"失败取证-截图: {path} ({len(image)} bytes)"
+
+    async def _append_failure_evidence(
+        self,
+        params: WaitForResponseParams,
+        trace: _RequestTrace,
+        trigger_desc: str,
+        diag_logs: list[str],
+    ) -> None:
+        """把失败现场写进动作日志：截图 / activeElement / 全量请求 / console。"""
+        if not params.failure_evidence:
+            return
+        try:
+            diag_logs.append(
+                f"失败取证-页面: url={_clip_trace(self.page.url, _TRACE_URL_CHARS)} "
+                f"trigger={trigger_desc}"
+            )
+            diag_logs.append(await self._save_failure_screenshot(params))
+            diag_logs.append(await self._active_element_line())
+            diag_logs.extend(
+                trace.describe_evidence_lines(int(params.evidence_max_items))
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 取证失败不能改变原失败结果
+            diag_logs.append(f"失败取证: <采集异常: {_clip_trace(exc, 160)}>")
+
     async def _execute(self) -> ActionResult[WaitForResponseResult]:
         start_time = time.time()
 
@@ -708,6 +1064,28 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
 
         trigger = params.trigger_locator
         trigger_desc = describe_spec(trigger) if trigger is not None else "<无>"
+        # 熔断闸门：上一轮已经连续 request_not_sent 达到阈值时，本次直接失败，
+        # 不再点击触发元素（避免对后续每个资源重复「点击但不发请求」）。
+        if self._circuit_already_open(params):
+            circuit_var = (params.circuit_open_var or "").strip()
+            logger.warning(
+                f"[WaitForResponseAction] 熔断已打开（{circuit_var}=true），"
+                f"跳过本次触发与等待: pattern={params.url_pattern} "
+                f"trigger={trigger_desc}"
+            )
+            return self._fail(
+                start_time,
+                error=(
+                    f"等待响应失败（{REQUEST_CIRCUIT_OPEN_MARKER}："
+                    f"连续 {REQUEST_NOT_SENT_MARKER} 已达到阈值 "
+                    f"{params.failure_streak_threshold}，熔断后不再点击触发元素）: "
+                    f"pattern={params.url_pattern} trigger={trigger_desc}"
+                ),
+                logs=[
+                    f"熔断标记 {circuit_var}=true，本次未执行点击，"
+                    "请优先排查账号风控 / 页面版本 / 请求是否被前端拦截"
+                ],
+            )
         # 区分「点击触发失败」与「响应等不到」：两者都长成超时，
         # 但排障方向完全不同（元素不可点 vs 请求没回来），必须给出不同错误信息。
         #
@@ -739,9 +1117,27 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
         trace = _RequestTrace()
 
         def _fail_action(
-            error: str, logs: list[str] | None = None
+            error: str,
+            logs: list[str] | None = None,
+            *,
+            request_not_sent: bool = False,
         ) -> ActionResult[WaitForResponseResult]:
-            """失败出口统一带上已采集的诊断日志（不改变 error 与重试策略）。"""
+            """失败出口统一带上已采集的诊断日志，并更新连续失败计数。
+
+            默认按「非 request_not_sent」处理（清零连续计数）；确实属于
+            「点击完成但没发出匹配请求」时显式传 True，累加并在错误里带出次数 /
+            熔断标记，便于直接检索。
+            """
+            streak, opened = self._record_failure_outcome(
+                params, request_not_sent=request_not_sent
+            )
+            if request_not_sent and streak:
+                error = f"{error}；连续{REQUEST_NOT_SENT_MARKER}={streak}"
+            if opened:
+                error = (
+                    f"{error}；{REQUEST_CIRCUIT_OPEN_MARKER}=true"
+                    f"（阈值={params.failure_streak_threshold}，后续调用将直接熔断）"
+                )
             return self._fail(start_time, error=error, logs=[*(logs or []), *diag_logs])
 
         for attempt in range(1, max_attempts + 1):
@@ -756,8 +1152,21 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             trace = _RequestTrace()
             # 请求观测必须在点击之前注册：与 expect_response 同一时间窗，
             # 才能回答「点击后到底有没有发出请求」这个关键问题。
+            # failure_evidence=true 时同时记录全量请求 / 请求失败 + console/pageerror。
             trace_handlers = _attach_request_trace(
-                self.page, matcher, expected_method, trace
+                self.page,
+                matcher,
+                expected_method,
+                trace,
+                trace_all=params.failure_evidence,
+                max_items=int(params.evidence_max_items),
+            )
+            diagnostic_handlers = (
+                _attach_page_diagnostics(
+                    self.page, trace, max_items=int(params.evidence_max_items)
+                )
+                if params.failure_evidence
+                else []
             )
             try:
                 # 关键点：**先注册监听，再触发**。Playwright 只捕获「注册之后到达」的响应，
@@ -972,6 +1381,9 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     if not await wait_bounded(wait_task, wait_budget):
                         for line in trace.describe_lines():
                             _record_diagnostic(diag_logs, line)
+                        await self._append_failure_evidence(
+                            params, trace, trigger_desc, diag_logs
+                        )
                         logger.warning(
                             f"[WaitForResponseAction] 等待响应无响应，已弃管: "
                             f"pattern={params.url_pattern} 预算={wait_budget:.1f}s "
@@ -985,6 +1397,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                                 f"method={expected_method or 'ANY'} trigger={trigger_desc}"
                             ),
                             logs=[f"等待响应超过 {wait_budget:.1f}s 预算，已放弃等待"],
+                            request_not_sent=not trace.sent,
                         )
                     response = await wait_task
                 finally:
@@ -1013,6 +1426,14 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                 # 先落请求观测：无论后续重试还是收口，这组证据都是排障起点。
                 for line in trace.describe_lines():
                     _record_diagnostic(diag_logs, line)
+                # 失败取证只在「本次尝试就是最终失败」时采集：
+                # 还要重试时截图/全量请求意义不大，且会明显拖慢重试节奏。
+                if params.failure_evidence and not (
+                    attempt < max_attempts and not trace.sent
+                ):
+                    await self._append_failure_evidence(
+                        params, trace, trigger_desc, diag_logs
+                    )
                 # 验证码优先收口：风控挑战挂着时再点只会被反复拦截，
                 # 而且每次重试都可能重复提交，必须在重试判定之前拦住。
                 if (
@@ -1068,6 +1489,7 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                         f"trigger={trigger_desc}"
                     ),
                     logs=[f"{exc}"],
+                    request_not_sent=not trace.sent,
                 )
             except PlaywrightError as exc:
                 # 非超时的元素级失败（detached / 不可见 / 视口外 / 被遮挡 …）：
@@ -1084,8 +1506,9 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                     logs=[str(exc)],
                 )
             finally:
-                # 请求观测只覆盖本次尝试窗口，避免跨步骤 / 跨重试累积。
+                # 请求观测 / 页面诊断只覆盖本次尝试窗口，避免跨步骤 / 跨重试累积。
                 _detach_request_trace(self.page, trace_handlers)
+                _detach_request_trace(self.page, diagnostic_handlers)
 
         if response is None:  # pragma: no cover - 循环内已覆盖所有失败出口
             return ActionResult(
@@ -1137,6 +1560,9 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
             f"method={response_method} body_chars={len(response_text)} "
             f"code={response_code}"
         )
+        # 命中响应说明本轮不存在「连续 request_not_sent」，计数器清零（不碰熔断标记：
+        # 熔断打开后本次调用本应在入口就被拦下，这里只兜底成功路径）。
+        self._record_failure_outcome(params, request_not_sent=False)
         return ActionResult(
             success=True,
             data=WaitForResponseResult(

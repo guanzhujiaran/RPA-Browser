@@ -8,6 +8,8 @@
 - 比较（== != < <= > >= in not in is is not）、布尔（and or）、
   一元（not - +）、二元（+ - * / % **）
 - list / tuple 字面量
+- 纯函数 ``normalize_text(value)``：去除所有空白、换行、零宽字符后返回字符串。
+  用于「肉眼相同但编辑器插入零宽字符 / 换行」的文本等价比较（站点无关）。
 
 JSON / JS 风格字面量：``true`` / ``false`` / ``null`` 与 Python 的
 ``True`` / ``False`` / ``None`` 等价（工作流 JSON 由前端编辑器手写，
@@ -31,6 +33,32 @@ _NAME_LITERALS: dict[str, Any] = {
     "true": True,
     "false": False,
     "null": None,
+}
+
+#: 零宽字符：编辑器 / 富文本组件常见的不可见字符，肉眼完全看不出来，
+#: 直接做字符串相等会把「内容其实一样」误判成不一致。
+_ZERO_WIDTH_CHARS = dict.fromkeys(
+    map(ord, "\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad"),
+    None,
+)
+
+
+def normalize_text(value: Any) -> str:
+    """文本归一化：去掉零宽字符与所有空白（空格 / 换行 / 制表符等）。
+
+    只做「不可见字符」层面的归一化，不改变可见正文，因此适合做
+    「输入框文本 vs 期望文案」的等价比较。None 按空串处理。
+    """
+    if value is None:
+        return ""
+    text = str(value).translate(_ZERO_WIDTH_CHARS)
+    # str.split() 无参数时按 Unicode 空白切分，覆盖全角空格 / NBSP 等
+    return "".join(text.split())
+
+
+#: 表达式可调用的纯函数白名单（禁止任何属性访问 / 任意函数调用）
+_SAFE_FUNCTIONS: dict[str, Any] = {
+    "normalize_text": normalize_text,
 }
 
 
@@ -97,6 +125,13 @@ def _eval_ast_node(node: ast.AST, variables: dict) -> Any:
             lv = _eval_ast_node(left, variables)
             rv = _eval_ast_node(right, variables)
             return _apply_binop(lv, op, rv)
+        case ast.Call(func=ast.Name(id), args=args, keywords=[]):
+            # 只允许白名单纯函数，且只接受位置参数：
+            # 不开放属性访问 / 任意函数，避免变成通用表达式执行器。
+            func = _SAFE_FUNCTIONS.get(id)
+            if func is None:
+                raise ValueError(f"不支持的函数调用: {id}")
+            return func(*[_eval_ast_node(arg, variables) for arg in args])
         case _:
             raise ValueError(f"不支持的操作: {type(node).__name__}")
 

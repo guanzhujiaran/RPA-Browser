@@ -372,7 +372,10 @@ class ClickParams(MouseActionParams):
 class InputParams(ElementActionParams):
     """输入操作参数 - 对应 locator.fill()
 
-    ``locator`` 留空时退化为「向当前焦点直接键入」（page.keyboard.type）。
+    ``locator`` 留空时**默认禁止**向当前焦点键入（page.keyboard.type）：
+    页面存在 fixed header / 弹层或被遮挡时，按键会落到错误元素（历史事故：
+    评论文本被输入到 B 站 header 搜索框）。确需全局键入时必须显式开启
+    ``allow_keyboard_without_locator``。
     """
 
     value: str = Field(max_length=10000, description="要输入的文本内容")
@@ -384,6 +387,14 @@ class InputParams(ElementActionParams):
             "用于评论、搜索词等「首尾空白无意义」的场景："
             "部分站点（如 B 站评论框）在文本以换行开头时会判定内容为空并拒绝提交，"
             "因此需要先规范化再输入。默认 false（保持旧行为）"
+        ),
+    )
+    allow_keyboard_without_locator: bool = Field(
+        default=False,
+        description=(
+            "没有 locator 时是否允许退化为 page.keyboard.type（向当前焦点键入）。"
+            "默认 false：禁止无定位器的键盘输入，避免 fixed header 遮挡 / 页面重排时"
+            "按键落到搜索框等错误元素。仅当动作明确需要给当前焦点输入时才置 true"
         ),
     )
     model_locator: LocatorSpec | None = Field(
@@ -417,6 +428,15 @@ class InputParams(ElementActionParams):
         le=1000,
         description="回退键盘输入的逐字符间隔（毫秒），默认 10ms",
     )
+    model_match_value: bool = Field(
+        default=True,
+        description=(
+            "是否要求编辑器模型全文与输入 value 等价（去掉空白 / 换行 / 零宽字符后相等），"
+            "而不只是「模型非空」。默认 true：模型里残留旧文本时原先的「非空」校验"
+            "会误报成功，导致点击发布后被组件静默吞掉。模型只提供 nodes、读不到全文时"
+            "自动退化为非空校验"
+        ),
+    )
 
     @model_validator(mode="after")
     def check_model_properties(self) -> "InputParams":
@@ -430,7 +450,10 @@ class InputParams(ElementActionParams):
         VariableSpec(
             name="model_ok",
             type="boolean",
-            description="编辑器内部模型是否非空（未配置 model_locator 时恒为 true）",
+            description=(
+                "编辑器内部模型是否通过校验：非空且（能读到全文时）与输入 value 等价；"
+                "未配置 model_locator 时恒为 true"
+            ),
         ),
         VariableSpec(name="model_value", description="编辑器模型值预览（如 inputValue 前缀）"),
         VariableSpec(
@@ -792,6 +815,59 @@ class WaitForResponseParams(BaseActionParams):
             "风控验证码定位器（可选）：点击前 / 点击后 / 等待超时前均探测，"
             "命中可见元素时立即判失败并标记 captcha_required，不再重试点击。"
             "选择器由动作 JSON 提供，动作本身不含任何站点判断"
+        ),
+    )
+    failure_evidence: bool = Field(
+        default=False,
+        description=(
+            "等待响应失败时是否采集现场证据（默认 false，保持旧行为）："
+            "页面截图（落盘）、全量网络请求列表（不只匹配 pattern）、"
+            "console / pageerror、document.activeElement 摘要，"
+            "统一写入 ActionResult.logs 供排查「点击了但请求没发出」"
+        ),
+    )
+    evidence_dir: str = Field(
+        default="",
+        max_length=500,
+        description=(
+            "失败截图保存目录（仅 failure_evidence=true 时生效）；"
+            "留空使用服务端默认目录 app/logs/wait_for_response_evidence"
+        ),
+    )
+    evidence_max_items: int = Field(
+        default=30,
+        ge=5,
+        le=200,
+        description=(
+            "失败取证时全量请求 / 请求失败列表的最大记录条数（默认 30，"
+            "超出只记录总数，避免日志无界膨胀）"
+        ),
+    )
+    failure_streak_var: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "连续失败计数器变量名（可选）：每次 action 以 request_not_sent 失败时 +1，"
+            "成功或其它失败类型时清零。用于「连续 N 次请求未发出就熔断」"
+        ),
+    )
+    failure_streak_threshold: int = Field(
+        default=0,
+        ge=0,
+        le=20,
+        description=(
+            "熔断阈值（默认 0=不熔断）：failure_streak_var 达到该值时，"
+            "把 circuit_open_var 置为 true；后续同变量作用域的调用直接失败、"
+            "不再点击触发元素"
+        ),
+    )
+    circuit_open_var: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "熔断状态变量名（可选）：达到阈值时写入 true；"
+            "该变量为 true 时本动作立即失败（request_not_sent_circuit_open），不再点击。"
+            "动作 JSON 可用它作为循环 break_condition 提前结束剩余尝试"
         ),
     )
     timeout: float = Field(

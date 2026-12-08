@@ -77,3 +77,26 @@ class TestExistingBehaviour:
     def test_disallowed_syntax_rejected(self):
         """白名单外的语法（函数调用 / 属性访问）直接判 False，不执行"""
         assert safe_evaluate_condition("__import__('os').getcwd() != ''", {}) is False
+        assert safe_evaluate_condition("unknown_func('x') == 'x'", {}) is False
+
+
+class TestNormalizeTextFunction:
+    """normalize_text：空白 / 换行 / 零宽字符不参与比较"""
+
+    def test_whitespace_and_newlines_ignored(self):
+        expression = "normalize_text(editor_text) == normalize_text(comment_text)"
+        variables = {"editor_text": "希望\n中奖  ", "comment_text": " 希望中奖"}
+        assert safe_evaluate_condition(expression, variables) is True
+
+    def test_zero_width_chars_ignored(self):
+        expression = "normalize_text(editor_text) == normalize_text(comment_text)"
+        variables = {
+            "editor_text": "希望\u200b中奖\ufeff",
+            "comment_text": "希望中奖",
+        }
+        assert safe_evaluate_condition(expression, variables) is True
+
+    def test_real_difference_still_detected(self):
+        expression = "normalize_text(editor_text) == normalize_text(comment_text)"
+        variables = {"editor_text": "旧草稿", "comment_text": "新评论"}
+        assert safe_evaluate_condition(expression, variables) is False

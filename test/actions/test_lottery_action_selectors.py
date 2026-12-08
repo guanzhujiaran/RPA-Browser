@@ -604,7 +604,7 @@ class TestSelectorsStatic:
         内容可能仍是「旧草稿 + 新文案」；历史上「重填后仍不一致」只打日志就继续
         发布，一旦发布按钮可用就会把旧草稿发到新动态。现在：
           1) 输入前先 Ctrl+A / Delete 清空，并 get_text 校验为空；
-          2) 校验改为严格相等（editor_text == comment_text）；
+          2) 校验改为归一化后严格相等（normalize_text(editor_text) == normalize_text(comment_text)）；
           3) 重填后仍不一致 → 记 failed；发布步骤整体挂在严格闸门 True 分支内，
              不一致时不会点击发布。
         """
@@ -639,8 +639,9 @@ class TestSelectorsStatic:
         check = exec_branch[input_index + 3]
         assert check.get("action_id") == "if_else"
         assert (check.get("params") or {}).get("expression") == (
-            "editor_text == comment_text and editor_model_ok == true"
-        ), "发布前必须严格比对输入框内容与本轮文案（不允许包含关系）"
+            "normalize_text(editor_text) == normalize_text(comment_text) "
+            "and editor_model_ok == true"
+        ), "发布前必须归一化比对输入框内容与本轮文案（空白/换行/零宽字符不参与）"
         # 输入框内容取自编辑器文本
         reader = exec_branch[input_index + 2]
         assert reader.get("action_id") == "get_text"
@@ -657,7 +658,7 @@ class TestSelectorsStatic:
             s for s in check["params"].get("FalseBranch") or [] if s.get("action_id") == "if_else"
         ][0]
         assert (recheck.get("params") or {}).get("expression") == (
-            "editor_text == comment_text"
+            "normalize_text(editor_text) == normalize_text(comment_text)"
         )
         recheck_false = recheck["params"].get("FalseBranch") or []
         assert "print" in [s.get("action_id") for s in recheck_false]
@@ -710,8 +711,9 @@ class TestSelectorsStatic:
             s
             for s in flat_branch
             if s.get("action_id") == "if_else"
-            and (s.get("params") or {}).get("expression")
-            == "reply_ok == false and editor_after != ''"
+            and (s.get("params") or {}).get("expression", "").startswith(
+                "reply_ok == false and editor_after != ''"
+            )
         ]
         assert retries, "缺少「本轮重试提交」闸门（发布无响应时必须在本次运行内重试）"
         retry_steps = retries[0]["params"].get("TrueBranch") or []
@@ -724,9 +726,20 @@ class TestSelectorsStatic:
             if s.get("action_id") == "press"
         }
         assert {"Control+A", "Delete"} <= keys, "重试前必须全选删除旧内容"
+        # 所有 press 都必须显式绑定可见编辑器定位器：禁止「无 locator 按键跟随当前焦点」
+        # （历史事故：焦点被 fixed header 抢走时评论文本进了搜索框）。
+        for press in (s for s in retry_steps if s.get("action_id") == "press"):
+            assert _locator_value(press) == ".brt-editor:visible", (
+                f"press 必须绑定 .brt-editor:visible，实际 {_locator_value(press)!r}"
+            )
         typed = [s for s in retry_steps if s.get("action_id") == "input"]
         assert typed, "重试必须重新键入评论"
-        assert _locator_value(typed[0]) is None, "重试要用键盘键入（无 locator = page.keyboard.type）"
+        assert _locator_value(typed[0]) == ".brt-editor:visible", (
+            "重试输入必须绑定 .brt-editor:visible（禁止 page.keyboard.type）"
+        )
+        assert (typed[0].get("params") or {}).get("model_fallback") is True, (
+            "重试输入必须开启 model_fallback，模型未更新时回退真实键盘输入"
+        )
         assert (typed[0].get("params") or {}).get("value") == "{{comment_text}}"
         assert (typed[0].get("params") or {}).get("trim") is True
         assert any(
@@ -740,8 +753,9 @@ class TestSelectorsStatic:
             s
             for s in retry_steps
             if s.get("action_id") == "if_else"
-            and (s.get("params") or {}).get("expression")
-            == "reply_ok == false and editor_after != ''"
+            and (s.get("params") or {}).get("expression", "").startswith(
+                "reply_ok == false and editor_after != ''"
+            )
         ]
         assert nested, "缺少第 2 级重试（刷新页面后重新提交）"
         nested_ids = [
