@@ -12,7 +12,7 @@
   "id": 2,
   "action_id": 104682832,
   "name": "参与B站抽奖",
-  "version": "1.4.7",
+  "version": "1.4.8",
   "action_type": "COMPOSITE",
   "parameters_schema": [],
   "steps": [
@@ -1938,6 +1938,44 @@
                 },
                 {
                   "params": {
+                    "locator": {
+                      "value": "bili-comments"
+                    },
+                    "timeout": 5000
+                  },
+                  "action_id": "scroll",
+                  "action_type": "scroll",
+                  "on_error": "continue"
+                },
+                {
+                  "params": {
+                    "state": "visible",
+                    "timeout": 8000,
+                    "locator": {
+                      "value": "bili-comment-box:has(.brt-editor:visible)"
+                    }
+                  },
+                  "action_id": "wait",
+                  "action_type": "wait",
+                  "on_error": "continue"
+                },
+                {
+                  "params": {
+                    "timeout": 3000
+                  },
+                  "action_id": "scroll",
+                  "action_type": "scroll",
+                  "on_error": "continue"
+                },
+                {
+                  "params": {
+                    "timeout": 800
+                  },
+                  "action_id": "wait",
+                  "action_type": "wait"
+                },
+                {
+                  "params": {
                     "kind": "visible",
                     "locator": {
                       "value": "bili-comments #disabled-commentbox"
@@ -2669,90 +2707,6 @@
                         "action_type": "print"
                       },
                       {
-                        "params": {
-                          "locator": {
-                            "value": ".brt-editor:visible"
-                          },
-                          "timeout": 5000
-                        },
-                        "action_id": "click",
-                        "action_type": "click",
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "key": "Control+A",
-                          "timeout": 5000,
-                          "locator": {
-                            "value": ".brt-editor:visible"
-                          }
-                        },
-                        "action_id": "press",
-                        "action_type": "press",
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "key": "Delete",
-                          "timeout": 5000,
-                          "locator": {
-                            "value": ".brt-editor:visible"
-                          }
-                        },
-                        "action_id": "press",
-                        "action_type": "press",
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "timeout": 500
-                        },
-                        "action_id": "wait",
-                        "action_type": "wait"
-                      },
-                      {
-                        "params": {
-                          "locator": {
-                            "value": ".brt-editor:visible"
-                          },
-                          "timeout": 5000,
-                          "fail_on_empty": false
-                        },
-                        "action_id": "get_text",
-                        "action_type": "get_text",
-                        "output_vars": [
-                          "editor_clear_text"
-                        ],
-                        "on_error": "continue"
-                      },
-                      {
-                        "params": {
-                          "expression": "editor_clear_text != ''",
-                          "TrueBranch": [
-                            {
-                              "params": {
-                                "message": "【第三方评论抽奖】评论输入前清空旧草稿未生效，输入框仍有内容（将由严格校验决定是否发布）：dynId={{oth_item.dynId}} 残留={{editor_clear_text}}",
-                                "log": {
-                                  "enabled": true,
-                                  "record_params": false,
-                                  "record_result": true,
-                                  "record_variables": false,
-                                  "only_on_error": false,
-                                  "max_payload_length": 4000
-                                }
-                              },
-                              "action_id": "print",
-                              "action_type": "print",
-                              "on_error": "continue"
-                            }
-                          ],
-                          "FalseBranch": []
-                        },
-                        "action_id": "if_else",
-                        "action_type": "if_else",
-                        "on_error": "continue"
-                      },
-                      {
                         "retry": 1,
                         "params": {
                           "value": "{{comment_text}}",
@@ -2854,9 +2808,9 @@
                                 "trigger_locator": {
                                   "value": "bili-comments #pub button.active"
                                 },
-                                "trigger_timeout": 8000,
-                                "timeout": 8000,
-                                "trigger_retries": 1,
+                                "trigger_timeout": 15000,
+                                "timeout": 45000,
+                                "trigger_retries": 0,
                                 "trigger_retry_interval": 2000,
                                 "trigger_frame_stall_policy": "force",
                                 "trigger_dispatch_event": true,
@@ -2958,41 +2912,6 @@
                                     },
                                     "action_id": "print",
                                     "action_type": "print",
-                                    "on_error": "continue"
-                                  },
-                                  {
-                                    "params": {
-                                      "locator": {
-                                        "value": ".brt-editor:visible"
-                                      },
-                                      "timeout": 5000
-                                    },
-                                    "action_id": "click",
-                                    "action_type": "click",
-                                    "on_error": "continue"
-                                  },
-                                  {
-                                    "params": {
-                                      "key": "Control+A",
-                                      "timeout": 5000,
-                                      "locator": {
-                                        "value": ".brt-editor:visible"
-                                      }
-                                    },
-                                    "action_id": "press",
-                                    "action_type": "press",
-                                    "on_error": "continue"
-                                  },
-                                  {
-                                    "params": {
-                                      "key": "Delete",
-                                      "timeout": 5000,
-                                      "locator": {
-                                        "value": ".brt-editor:visible"
-                                      }
-                                    },
-                                    "action_id": "press",
-                                    "action_type": "press",
                                     "on_error": "continue"
                                   },
                                   {
@@ -3100,9 +3019,9 @@
                                       "trigger_locator": {
                                         "value": "bili-comments #pub button.active"
                                       },
-                                      "trigger_timeout": 8000,
-                                      "timeout": 8000,
-                                      "trigger_retries": 1,
+                                      "trigger_timeout": 15000,
+                                      "timeout": 45000,
+                                      "trigger_retries": 0,
                                       "trigger_retry_interval": 1500,
                                       "trigger_frame_stall_policy": "force",
                                       "trigger_dispatch_event": true,
@@ -3337,9 +3256,9 @@
                                             "trigger_locator": {
                                               "value": "bili-comments #pub button.active"
                                             },
-                                            "trigger_timeout": 8000,
-                                            "timeout": 8000,
-                                            "trigger_retries": 1,
+                                            "trigger_timeout": 15000,
+                                            "timeout": 45000,
+                                            "trigger_retries": 0,
                                             "trigger_retry_interval": 1500,
                                             "trigger_frame_stall_policy": "force",
                                             "trigger_dispatch_event": true,
@@ -4458,48 +4377,6 @@
                               },
                               "action_id": "print",
                               "action_type": "print"
-                            },
-                            {
-                              "params": {
-                                "locator": {
-                                  "value": ".brt-editor:visible"
-                                },
-                                "timeout": 5000
-                              },
-                              "action_id": "click",
-                              "action_type": "click",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "key": "Control+A",
-                                "timeout": 5000,
-                                "locator": {
-                                  "value": ".brt-editor:visible"
-                                }
-                              },
-                              "action_id": "press",
-                              "action_type": "press",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "key": "Delete",
-                                "timeout": 5000,
-                                "locator": {
-                                  "value": ".brt-editor:visible"
-                                }
-                              },
-                              "action_id": "press",
-                              "action_type": "press",
-                              "on_error": "continue"
-                            },
-                            {
-                              "params": {
-                                "timeout": 500
-                              },
-                              "action_id": "wait",
-                              "action_type": "wait"
                             },
                             {
                               "retry": 1,

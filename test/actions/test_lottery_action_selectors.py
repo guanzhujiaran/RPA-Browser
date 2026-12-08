@@ -597,13 +597,50 @@ class TestSelectorsStatic:
         assert log_step.get("action_id") == "print"
         assert (log_step.get("params") or {}).get("log", {}).get("enabled") is True
 
+    def test_comment_area_scrolled_and_back_to_top_before_input(self, action_data):
+        """输入评论前：先滚到评论区触发懒加载，再滚回顶部，最后交给 fill 自动滚动
+
+        真实浏览器验证（2026-12-09）：评论框在 `bili-comments` 的 shadow DOM 内，
+        离首屏约 1000px；先滚到评论区可确保组件/草稿状态就绪，再回顶部后由
+        Playwright fill 自动把编辑器滚进视口，避免手工坐标点击落到 fixed header。
+        """
+        loop = next(
+            step
+            for step in action_data["steps"]
+            if step.get("action_id") == "loop"
+            and "others" in str((step.get("params") or {}).get("loop_items_var", ""))
+        )
+        branch = loop["params"]["loopBranch"][3]["params"]["FalseBranch"]
+        ids = [step.get("action_id") for step in branch]
+        thread_wait = next(
+            i
+            for i, step in enumerate(branch)
+            if step.get("action_id") == "wait"
+            and _locator_value(step) == "bili-comments bili-comment-thread-renderer"
+        )
+        after = branch[thread_wait + 1:thread_wait + 8]
+        after_ids = [step.get("action_id") for step in after]
+        assert after_ids[:3] == ["wait", "scroll", "wait"], after_ids
+        # 第一次 scroll：滚到评论区（元素模式）
+        assert _locator_value(after[1]) == "bili-comments", _locator_value(after[1])
+        # 等待真实评论编辑器出现（shadow DOM 内的 bili-comment-box）
+        assert _locator_value(after[2]) == "bili-comment-box:has(.brt-editor:visible)"
+        # 第二次 scroll：无 locator / 无 x,y → window.scrollTo(0, 0) 回顶部
+        assert after[3].get("action_id") == "scroll"
+        assert _locator_value(after[3]) is None
+        assert (after[3].get("params") or {}).get("x") is None
+        assert (after[3].get("params") or {}).get("y") is None
+        # 之后才是 disabled-commentbox 判定与输入流程
+        assert "element_state" in ids[ids.index("wait", thread_wait + 1):], ids
+
     def test_editor_content_checked_before_publish(self, action_data):
         """发布前输入框内容必须严格等于本轮文案，否则不发布并记 failed
 
-        2026-12-07：换动态后 B 站评论框会回填上一条未发出的草稿，靠 fill 覆盖后
-        内容可能仍是「旧草稿 + 新文案」；历史上「重填后仍不一致」只打日志就继续
-        发布，一旦发布按钮可用就会把旧草稿发到新动态。现在：
-          1) 输入前先 Ctrl+A / Delete 清空，并 get_text 校验为空；
+        2026-12-09：真实浏览器验证后，评论输入完全交给 InputAction 的 fill
+        （Playwright 自动滚动/聚焦），不再手工 click 编辑器后按 Ctrl+A / Delete：
+        评论框在 shadow DOM 内，坐标点击在 fixed header 遮挡时可能落到搜索框。
+        现在：
+          1) 输入前不产生任何 click / press，直接 fill（fill 会替换旧草稿）；
           2) 校验改为归一化后严格相等（normalize_text(editor_text) == normalize_text(comment_text)）；
           3) 重填后仍不一致 → 记 failed；发布步骤整体挂在严格闸门 True 分支内，
              不一致时不会点击发布。
@@ -617,24 +654,17 @@ class TestSelectorsStatic:
             and _locator_value(s) == ".brt-editor:visible"
         ][0]
 
-        # 输入前清空：click 聚焦 → Ctrl+A → Delete → get_text 校验为空
-        clear_block = exec_branch[:input_index]
-        clear_ids = [s.get("action_id") for s in clear_block[-6:]]
-        assert clear_ids == ["click", "press", "press", "wait", "get_text", "if_else"], (
-            f"输入前必须清空旧草稿并校验为空，实际 {clear_ids}"
+        # 输入前不允许再有 click / press：避免坐标点击被 fixed header 截走，
+        # 也避免「先点编辑器 → Ctrl+A/Delete」在 shadow DOM 刷新后焦点丢失。
+        before_input = exec_branch[:input_index]
+        assert not [
+            s for s in before_input if s.get("action_id") in ("click", "press")
+        ], f"输入前不得再手工点击/按键，实际 {[s.get('action_id') for s in before_input]}"
+        input_params = exec_branch[input_index].get("params") or {}
+        assert input_params.get("model_fallback") is True, (
+            "输入必须开启 model_fallback，模型未更新时回退真实键盘输入"
         )
-        clear_keys = [
-            (s.get("params") or {}).get("key")
-            for s in clear_block[-5:]
-            if s.get("action_id") == "press"
-        ]
-        assert clear_keys == ["Control+A", "Delete"], "清空旧草稿必须 Ctrl+A 全选后 Delete"
-        clear_reader = clear_block[-2]
-        assert _locator_value(clear_reader) == ".brt-editor:visible"
-        assert "editor_clear_text" in (clear_reader.get("output_vars") or [])
-        assert (clear_block[-1].get("params") or {}).get("expression") == (
-            "editor_clear_text != ''"
-        ), "清空后必须校验输入框为空"
+        assert input_params.get("model_locator"), "输入必须绑定编辑器宿主做模型校验"
 
         check = exec_branch[input_index + 3]
         assert check.get("action_id") == "if_else"
@@ -648,7 +678,7 @@ class TestSelectorsStatic:
         assert _locator_value(reader) == ".brt-editor:visible"
         assert "editor_text" in (reader.get("output_vars") or [])
         # 输入必须去首尾空白：模型输出常带前导换行，B 站会判空内容而拒绝发布
-        assert (exec_branch[input_index].get("params") or {}).get("trim") is True
+        assert input_params.get("trim") is True
 
         refill_ids = [s.get("action_id") for s in check["params"].get("FalseBranch") or []]
         assert "input" in refill_ids, "内容不一致必须重填"
@@ -698,9 +728,9 @@ class TestSelectorsStatic:
 
         2026-11-27 run 789cfbf7：12 条资源记「评论未提交成功(发布后输入框
         仍有内容)，下一轮重试」——点击发布 3 次都没发出 `/x/v2/reply/add`。
-        现在发布与读取 `editor_after` 之后加两级本轮重试：
-          1) 重新聚焦编辑器 → Ctrl+A / Delete 清空 → 键盘真实键入 → 再点发布；
-          2) 仍无响应则刷新动态页、重新填入评论再点发布。
+        2026-12-09 真实浏览器验证：B 站把发布请求延迟约 20s 才真正发出，
+        8s 等待会误判 request_not_sent。现在发布等待 45s、不自动重复点击；
+        本轮重试改为 1) 直接用 fill 重填 → 再点发布；2) 仍无响应则刷新动态页重填。
         不允许「本轮直接记 failed，等下一轮」。
         """
         exec_branch = _others_exec_branch(action_data)
@@ -719,19 +749,10 @@ class TestSelectorsStatic:
         retry_steps = retries[0]["params"].get("TrueBranch") or []
         ids = [s.get("action_id") for s in retry_steps]
 
-        # 第 1 级：清空 + 键盘真实键入（fill 之外的输入路径）+ 再次点发布
-        keys = {
-            (s.get("params") or {}).get("key")
-            for s in retry_steps
-            if s.get("action_id") == "press"
-        }
-        assert {"Control+A", "Delete"} <= keys, "重试前必须全选删除旧内容"
-        # 所有 press 都必须显式绑定可见编辑器定位器：禁止「无 locator 按键跟随当前焦点」
-        # （历史事故：焦点被 fixed header 抢走时评论文本进了搜索框）。
-        for press in (s for s in retry_steps if s.get("action_id") == "press"):
-            assert _locator_value(press) == ".brt-editor:visible", (
-                f"press 必须绑定 .brt-editor:visible，实际 {_locator_value(press)!r}"
-            )
+        # 第 1 级：fill 重填 + 再次点发布；不再手工点编辑器 / Ctrl+A / Delete
+        assert not [
+            s for s in retry_steps if s.get("action_id") in ("click", "press")
+        ], "重试输入必须直接用 fill，不得再手工点击/按键（避免 fixed header 抢焦点）"
         typed = [s for s in retry_steps if s.get("action_id") == "input"]
         assert typed, "重试必须重新键入评论"
         assert _locator_value(typed[0]) == ".brt-editor:visible", (
@@ -742,11 +763,16 @@ class TestSelectorsStatic:
         )
         assert (typed[0].get("params") or {}).get("value") == "{{comment_text}}"
         assert (typed[0].get("params") or {}).get("trim") is True
-        assert any(
-            s.get("action_id") == "wait_for_response"
-            and _locator_value(s, "trigger_locator") == COMMENT_PUB_SELECTOR
+        retry_waits = [
+            s
             for s in retry_steps
-        ), "重试必须再次点击发布并等待评论接口响应"
+            if s.get("action_id") == "wait_for_response"
+            and _locator_value(s, "trigger_locator") == COMMENT_PUB_SELECTOR
+        ]
+        assert retry_waits, "重试必须再次点击发布并等待评论接口响应"
+        # B 站发布请求延迟约 20s：重试也必须给足等待，且禁止动作内部自动重复点击
+        assert (retry_waits[0].get("params") or {}).get("timeout") >= 45000
+        assert (retry_waits[0].get("params") or {}).get("trigger_retries") == 0
 
         # 第 2 级：刷新页面后重填再发布
         nested = [
