@@ -149,6 +149,72 @@ async def test_missing_user_config_skips_push_keeps_inbox(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_action_push_config_overrides_user_config(monkeypatch):
+    """动作自带 push_config 时直接使用，不读用户通知配置，也不发站内"""
+    from bili_common.models.push import PushChannelConfig
+
+    publish = AsyncMock(return_value=True)
+    push = AsyncMock(return_value=None)
+    monkeypatch.setattr(notify_mod, "publish_notify", publish)
+    monkeypatch.setattr(notify_mod.push_msg, "send", push)
+
+    class _BrowserSvc:
+        def __init__(self, mid):
+            raise AssertionError("提供 push_config 时不应读取用户通知配置")
+
+    monkeypatch.setattr(notify_mod, "BrowserService", _BrowserSvc)
+
+    conf = PushChannelConfig(pushme_key="k", pushme_url="https://push.example")
+    result = await run_notify(
+        NotifyParams(
+            title="动作自带推送",
+            content="x",
+            channel="push",
+            dedupe_key="action_push_config",
+            push_config=conf,
+        )
+    )
+
+    assert result.success
+    assert result.data.push_sent is True
+    assert result.data.inbox_sent is False
+    assert push.await_count == 1
+    assert push.await_args.kwargs["conf"] is conf
+
+
+@pytest.mark.asyncio
+async def test_empty_action_push_config_skips_push(monkeypatch):
+    """动作自带配置为空（工作流未赋值）：跳过推送，也不回落用户配置"""
+    from bili_common.models.push import PushChannelConfig
+
+    publish = AsyncMock(return_value=True)
+    push = AsyncMock(return_value=None)
+    monkeypatch.setattr(notify_mod, "publish_notify", publish)
+    monkeypatch.setattr(notify_mod.push_msg, "send", push)
+
+    class _BrowserSvc:
+        def __init__(self, mid):
+            raise AssertionError("动作自带配置时不应读取用户通知配置")
+
+    monkeypatch.setattr(notify_mod, "BrowserService", _BrowserSvc)
+
+    result = await run_notify(
+        NotifyParams(
+            title="空推送配置",
+            content="x",
+            channel="push",
+            dedupe_key="empty_push_config",
+            push_config=PushChannelConfig(),
+        )
+    )
+
+    assert result.success
+    assert result.data.push_sent is False
+    assert result.data.inbox_sent is False
+    assert push.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_empty_title_fails(channels):
     result = await run_notify(NotifyParams(title="   "))
 

@@ -11,6 +11,24 @@ from playwright.async_api import Page, Route
 
 from app.models.execution.action_params import LocatorSpec, WaitForResponseParams
 from app.models.execution.enums import HttpMethodEnum, UrlPatternTypeEnum
+from app.services.RPA_browser.session.page_health import FrameProgress
+
+
+class _ProbeSequence:
+    """按调用顺序返回预设帧探测结果的假探测。"""
+
+    def __init__(self, results: list[FrameProgress]):
+        self.results = list(results)
+        self.calls: list[float] = []
+
+    async def __call__(self, page: Page, *, window_ms: float = 300) -> FrameProgress:
+        self.calls.append(window_ms)
+        index = min(len(self.calls) - 1, len(self.results) - 1)
+        return self.results[index]
+
+
+def _frames(produced: bool) -> FrameProgress:
+    return FrameProgress(frames=1 if produced else 0, window_ms=300)
 
 
 @pytest.fixture(autouse=True)
@@ -377,6 +395,108 @@ class TestWaitForResponseAction:
         )
         result = await action.execute()
 
+        assert result.success
+        assert result.data.response_status == 202
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_frame_stall_reactivates_then_clicks(self, monkeypatch):
+        """未产帧时先激活窗口复探：恢复产帧后按正常点击触发请求，不判失败"""
+        from app.services.execution import click_guard as click_guard_module
+        from app.services.execution.actions import wait_for_response as wfr_module
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            """
+            <button id="go">发布</button>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                fetch('https://mock.local/api/ping', {method: 'POST'});
+              });
+            </script>
+            """
+        )
+        click_probe = _ProbeSequence(
+            [_frames(False), _frames(False), _frames(True)]
+        )
+        monkeypatch.setattr(click_guard_module, "probe_frame_progress", click_probe)
+        fallback_probe = _ProbeSequence([_frames(True)])
+        monkeypatch.setattr(wfr_module, "probe_frame_progress", fallback_probe)
+        activations: list[int] = []
+
+        async def _fake_bring_to_front() -> None:
+            activations.append(1)
+
+        monkeypatch.setattr(self.page, "bring_to_front", _fake_bring_to_front)
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=3000,
+                trigger_frame_stall_policy="fail",
+                timeout=2000,
+            ),
+        )
+        result = await action.execute()
+
+        assert activations, "未产帧后必须先激活窗口"
+        assert fallback_probe.calls, "激活后必须复探一次"
+        assert result.success
+        assert result.data.response_status == 202
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_frame_stall_force_clicks_when_still_frozen(self, monkeypatch):
+        """复探仍为 0 帧时 force 点击一次：不依赖 rAF 也能把请求发出去"""
+        from app.services.execution import click_guard as click_guard_module
+        from app.services.execution.actions import wait_for_response as wfr_module
+        from app.services.execution.actions.wait_for_response import (
+            WaitForResponseAction,
+        )
+
+        await self._prepare()
+        await self.page.set_content(
+            """
+            <button id="go">发布</button>
+            <script>
+              document.getElementById('go').addEventListener('click', () => {
+                fetch('https://mock.local/api/ping', {method: 'POST'});
+              });
+            </script>
+            """
+        )
+        click_probe = _ProbeSequence([_frames(False), _frames(False)])
+        monkeypatch.setattr(click_guard_module, "probe_frame_progress", click_probe)
+        fallback_probe = _ProbeSequence([_frames(False)])
+        monkeypatch.setattr(wfr_module, "probe_frame_progress", fallback_probe)
+
+        async def _fake_bring_to_front() -> None:
+            return None
+
+        monkeypatch.setattr(self.page, "bring_to_front", _fake_bring_to_front)
+
+        action = WaitForResponseAction.new_action(
+            mid=1,
+            page=self.page,
+            variables={},
+            params=WaitForResponseParams(
+                url_pattern="**/api/ping",
+                method=HttpMethodEnum.POST,
+                trigger_locator=LocatorSpec(value="#go"),
+                trigger_timeout=3000,
+                trigger_frame_stall_policy="fail",
+                timeout=2000,
+            ),
+        )
+        result = await action.execute()
+
+        assert len(click_probe.calls) >= 2, "首次探测 + force 点击前复探"
         assert result.success
         assert result.data.response_status == 202
 

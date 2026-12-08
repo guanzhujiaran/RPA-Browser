@@ -49,7 +49,7 @@ SPACE_NICKNAME_SELECTOR = ".upinfo-detail__top .nickname"
 
 #: 评论「发布」按钮：评论区在 open shadow DOM 内，`:has(.brt-editor:not(:empty))`
 #: 保证只在编辑器已有内容时才命中（否则会点到空内容按钮，点了也不发请求）
-COMMENT_PUB_SELECTOR = "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
+COMMENT_PUB_SELECTOR = "bili-comments #pub button.active"
 
 #: B 站评论验证码（RiskControlCaptcha → BiliWordVerify）真实 DOM；
 #: 发布按钮自带的 data-v-risk="fingerprint" 不是验证码，禁止再进选择器
@@ -224,7 +224,20 @@ class TestSelectorsStatic:
         ]
         assert len(captcha_notifies) == 1, "缺少验证码通知"
         notify_params = captcha_notifies[0]["params"]
-        assert notify_params.get("channel") == "both", "验证码通知要同时走外部推送与站内"
+        assert notify_params.get("channel") == "push", (
+            "验证码通知使用动作自带的 push 配置，不依赖用户配置/站内"
+        )
+        push_config = notify_params.get("push_config") or {}
+        assert push_config.get("pushme_key") == "{{captcha_pushme_key}}", (
+            "pushme key 必须由工作流变量赋值，不能写死在动作里"
+        )
+        assert push_config.get("pushme_url") == "{{captcha_pushme_url}}", (
+            "pushme 地址应由工作流变量赋值"
+        )
+        input_names = {v.get("name") for v in action_data.get("input_vars") or []}
+        assert {"captcha_pushme_key", "captcha_pushme_url"} <= input_names, (
+            "缺少验证码 push 配置的输入变量声明"
+        )
         assert notify_params.get("once_per_day") is False, (
             "每次 captcha episode 都要发一次，不能按天去重"
         )
@@ -626,7 +639,7 @@ class TestSelectorsStatic:
         check = exec_branch[input_index + 3]
         assert check.get("action_id") == "if_else"
         assert (check.get("params") or {}).get("expression") == (
-            "editor_text == comment_text"
+            "editor_text == comment_text and editor_model_ok == true"
         ), "发布前必须严格比对输入框内容与本轮文案（不允许包含关系）"
         # 输入框内容取自编辑器文本
         reader = exec_branch[input_index + 2]
@@ -659,8 +672,9 @@ class TestSelectorsStatic:
 
         # 发布步骤（wait_for_response 的触发定位器承载点击）必须整体挂在
         # 严格校验闸门的 True 分支内：不一致时不会点击发布。
-        # 选择器带 `:has(.brt-editor:not(:empty))`：评论框在 shadow DOM 内，
-        # 只有编辑器已有内容时才允许点「发布」，避免点到空内容按钮（点击无效）。
+        # 选择器与前置 wait 保持一致（`bili-comments #pub button.active`）：
+        # 既避免 shadow DOM 内 `:has(:not(:empty))` 的命中抖动，也保证按钮
+        # 处于可发布状态后才点击。
         publish_steps = [
             s
             for s in _flatten_steps(exec_branch)

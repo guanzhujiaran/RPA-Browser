@@ -45,6 +45,44 @@ _LEVEL_SUBJECT: dict[NotifyLevelEnum, str] = {
     NotifyLevelEnum.URGENT: push_msg.PushSubject.FAILURE,
 }
 
+#: 判定动作自带 push_config 是否真的配置了渠道：只看各渠道的凭据/地址字段，
+#: 忽略模板、优先级等在「空配置」时也会带默认值的展示型字段。
+_PUSH_CHANNEL_FIELDS: tuple[str, ...] = (
+    "bark_push",
+    "dd_bot_token",
+    "fskey",
+    "gobot_url",
+    "gobot_token",
+    "gotify_url",
+    "gotify_token",
+    "igot_push_key",
+    "push_key",
+    "deer_key",
+    "chat_url",
+    "chat_token",
+    "push_plus_token",
+    "we_plus_bot_token",
+    "qmsg_key",
+    "qywx_am",
+    "qywx_key",
+    "tg_bot_token",
+    "aibotk_key",
+    "smtp_server",
+    "pushme_key",
+    "chronocat_token",
+    "webhook_url",
+    "ntfy_topic",
+    "wxpusher_app_token",
+)
+
+
+def _has_push_channel(config) -> bool:
+    """动作自带的 push_config 是否至少配置了一个渠道凭据。"""
+    return any(
+        str(getattr(config, name, "") or "").strip()
+        for name in _PUSH_CHANNEL_FIELDS
+    )
+
 
 def _today() -> str:
     """服务时区（settings.app_timezone）的当前自然日，用于按天去重。"""
@@ -115,11 +153,30 @@ class NotifyAction(BaseAction[NotifyParams]):
         inbox_sent = False
         push_sent = False
 
-        # ── 通道一：外部推送（未配置 per-user 渠道时跳过，仅保留站内通知）──
+        # ── 通道一：外部推送 ──
+        # 动作可通过 push_config 自带渠道配置（不读用户 NotificationConfig）；
+        # 未提供时才回落用户配置，都没有则跳过。
         if p.channel in ("both", "push"):
             try:
-                async with DatabaseSessionManager.async_session() as session:
-                    config = await BrowserService(int(mid)).get_notification_config(session)
+                config = p.push_config
+                if config is not None:
+                    if _has_push_channel(config):
+                        logger.info(
+                            f"[NotifyAction] 使用动作自带推送配置: mid={mid}"
+                        )
+                    else:
+                        # 动作 JSON 里 push_config 用的是工作流变量；未赋值时
+                        # 视为未配置，不回落用户配置，也不发送空渠道消息。
+                        logger.info(
+                            f"[NotifyAction] 动作自带推送配置为空"
+                            f"（工作流未赋值），跳过外部推送: mid={mid}"
+                        )
+                        config = None
+                else:
+                    async with DatabaseSessionManager.async_session() as session:
+                        config = await BrowserService(
+                            int(mid)
+                        ).get_notification_config(session)
                 if config:
                     await push_msg.send(
                         title=title,
@@ -133,8 +190,7 @@ class NotifyAction(BaseAction[NotifyParams]):
                     push_sent = True
                 else:
                     logger.info(
-                        f"[NotifyAction] 未配置 per-user 推送渠道，跳过外部推送"
-                        f"（仅站内通知）: mid={mid}"
+                        f"[NotifyAction] 未配置外部推送渠道，跳过: mid={mid}"
                     )
             except Exception as exc:  # noqa: BLE001 - 通知失败绝不影响业务
                 logger.warning(f"[NotifyAction] 外部推送异常: mid={mid}, error={exc}")

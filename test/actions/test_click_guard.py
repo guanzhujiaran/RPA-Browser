@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pytest
 from playwright.async_api import Page
@@ -86,6 +86,23 @@ class _FrozenProbe:
 
     async def __call__(self, page: Page, *, window_ms: float = 300) -> FrameProgress:
         return FrameProgress(frames=0, window_ms=window_ms, timed_out=True)
+
+
+@dataclass
+class _SequenceProbe:
+    """按调用顺序返回预设探测结果的假探测（复探恢复产帧用）。"""
+
+    results: list[FrameProgress]
+    calls: list[float] = field(default_factory=list)
+
+    async def __call__(self, page: Page, *, window_ms: float = 300) -> FrameProgress:
+        self.calls.append(window_ms)
+        index = min(len(self.calls) - 1, len(self.results) - 1)
+        return self.results[index]
+
+
+def _frames(produced: bool, window_ms: float = 300) -> FrameProgress:
+    return FrameProgress(frames=1 if produced else 0, window_ms=window_ms)
 
 
 class _FrozenPage:
@@ -216,15 +233,65 @@ class TestGuardedClick:
         assert outcome.dispatch is None
 
     @pytest.mark.asyncio(loop_scope="session")
-    async def test_frame_probe_is_cached_per_page(self, stalled_probe):
+    async def test_frame_probe_is_cached_per_page(self, monkeypatch):
         """同一页面一个 TTL 窗口内只探测一次（不给每次点击加探测开销）"""
+        probe = _SequenceProbe(results=[_frames(True)])
+        monkeypatch.setattr(click_guard, "probe_frame_progress", probe)
         await self._load(_STATIC_BUTTON_HTML)
         config = ClickGuardConfig(timeout_ms=5000, frame_probe_ttl_seconds=60)
 
         await guarded_click(self.page, self.page.locator("#go"), ClickOptions(), config)
         await guarded_click(self.page, self.page.locator("#go"), ClickOptions(), config)
 
-        assert stalled_probe.calls == [300], "第二次点击应命中缓存"
+        assert probe.calls == [300], "第二次点击应命中缓存"
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_fail_policy_recovers_after_reactivation(self, monkeypatch):
+        """fail 策略下先激活窗口复探：恢复产帧则正常点击，不再判失败"""
+        probe = _SequenceProbe(results=[_frames(False), _frames(True)])
+        monkeypatch.setattr(click_guard, "probe_frame_progress", probe)
+        activations: list[float] = []
+
+        async def _fake_bring_to_front() -> None:
+            activations.append(time.monotonic())
+
+        monkeypatch.setattr(self.page, "bring_to_front", _fake_bring_to_front)
+        await self._load(_STATIC_BUTTON_HTML)
+
+        outcome = await guarded_click(
+            self.page,
+            self.page.locator("#go"),
+            ClickOptions(),
+            ClickGuardConfig(
+                timeout_ms=5000,
+                stall_policy=FrameStallPolicyEnum.FAIL,
+            ),
+        )
+
+        assert activations, "冻结后必须先激活窗口"
+        assert len(probe.calls) == 2, "激活后必须复探一次"
+        assert outcome.forced is False, "复探恢复产帧后应走正常点击"
+        assert outcome.frame_progress is not None
+        assert outcome.frame_progress.stalled is False
+        assert await self.page.evaluate("window.__clicked") == 1
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_fail_policy_still_fails_after_reactivation(self, stalled_probe):
+        """复探仍为 0 帧时 fail 策略继续判失败（不吞错误）"""
+        await self._load(_MOVING_BUTTON_HTML)
+
+        with pytest.raises(PageFrameStalledError):
+            await guarded_click(
+                self.page,
+                self.page.locator("#go"),
+                ClickOptions(),
+                ClickGuardConfig(
+                    timeout_ms=5000,
+                    stall_policy=FrameStallPolicyEnum.FAIL,
+                ),
+            )
+
+        assert len(stalled_probe.calls) == 2, "首次探测 + 激活后复探"
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_stalled_frames_force_completes_click_once(self, stalled_probe):

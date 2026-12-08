@@ -21,6 +21,7 @@ from pydantic import Field, field_validator, model_validator
 from sqlmodel import SQLModel
 
 from bili_common.models.notify import NotifyLevelEnum
+from bili_common.models.push import PushChannelConfig
 
 from app.models.database.workflow.resource_record import ResourceProcessStatus
 from app.models.execution.condition_models import ConditionRule
@@ -1406,6 +1407,13 @@ class NotifyParams(BaseActionParams):
     once_per_day: bool = Field(
         default=True,
         description="按服务时区自然日去重：同一天内相同 key 只发一次，避免循环里刷屏",
+    )
+    push_config: PushChannelConfig | None = Field(
+        default=None,
+        description=(
+            "动作自带的外部推送渠道配置（pushme/pushplus 等）；"
+            "提供后直接使用该配置，不再读取用户 NotificationConfig"
+        ),
     )
 
 

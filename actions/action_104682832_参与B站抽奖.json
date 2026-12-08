@@ -12,7 +12,7 @@
   "id": 2,
   "action_id": 104682832,
   "name": "参与B站抽奖",
-  "version": "1.4.3",
+  "version": "1.4.5",
   "action_type": "COMPOSITE",
   "parameters_schema": [],
   "steps": [
@@ -857,16 +857,60 @@
               "FalseBranch": [
                 {
                   "params": {
-                    "success": false,
-                    "fail_reason": "预约未成功",
-                    "resource_id": "{{rs_item.reserve_sid}}",
-                    "resource_type": "bili_lottery_reserve"
+                    "expression": "rs_found == false or rs_card_count == 0",
+                    "TrueBranch": [
+                      {
+                        "params": {
+                          "message": "【预约抽奖】未找到预约模块，活动已结束/不可预约 → 记 skipped 终态，后续轮次不再重试：sid={{rs_item.reserve_sid}}",
+                          "log": {
+                            "enabled": true,
+                            "record_params": false,
+                            "record_result": true,
+                            "record_variables": false,
+                            "only_on_error": false,
+                            "max_payload_length": 4000
+                          }
+                        },
+                        "action_id": "print",
+                        "action_type": "print",
+                        "input_vars": {
+                          "skip_reason": "预约模块不存在（活动已结束/不可预约，终态跳过）",
+                          "action_reserve": "终态跳过"
+                        }
+                      },
+                      {
+                        "params": {
+                          "success": true,
+                          "status": "skipped",
+                          "fail_reason": "预约模块不存在，活动已结束/不可预约，终态跳过",
+                          "resource_id": "{{rs_item.reserve_sid}}",
+                          "resource_type": "bili_lottery_reserve"
+                        },
+                        "action_id": "mark_resource_result",
+                        "action_type": "mark_resource_result",
+                        "input_vars": {
+                          "record_note": "skipped：页面上已无 .subscribe-section-warp 预约模块（活动已结束/不可预约），终态跳过"
+                        }
+                      }
+                    ],
+                    "FalseBranch": [
+                      {
+                        "params": {
+                          "success": false,
+                          "fail_reason": "预约未成功",
+                          "resource_id": "{{rs_item.reserve_sid}}",
+                          "resource_type": "bili_lottery_reserve"
+                        },
+                        "action_id": "mark_resource_result",
+                        "action_type": "mark_resource_result",
+                        "input_vars": {
+                          "skip_reason": "预约未成功(joined=false)"
+                        }
+                      }
+                    ]
                   },
-                  "action_id": "mark_resource_result",
-                  "action_type": "mark_resource_result",
-                  "input_vars": {
-                    "skip_reason": "预约未成功(joined=false)"
-                  }
+                  "action_id": "if_else",
+                  "action_type": "if_else"
                 }
               ]
             },
@@ -1195,6 +1239,29 @@
                   },
                   "action_id": "click",
                   "action_type": "click"
+                },
+                {
+                  "params": {
+                    "locator": {
+                      "value": ".bili-dyn-share-publishing__action"
+                    },
+                    "timeout": 5000
+                  },
+                  "action_id": "scroll",
+                  "action_type": "scroll",
+                  "on_error": "continue"
+                },
+                {
+                  "params": {
+                    "state": "visible",
+                    "locator": {
+                      "value": ".bili-dyn-share-publishing__action"
+                    },
+                    "timeout": 10000
+                  },
+                  "action_id": "wait",
+                  "action_type": "wait",
+                  "on_error": "continue"
                 },
                 {
                   "params": {
@@ -1920,6 +1987,29 @@
                                     },
                                     "action_id": "click",
                                     "action_type": "click"
+                                  },
+                                  {
+                                    "params": {
+                                      "locator": {
+                                        "value": ".bili-dyn-share-publishing__action"
+                                      },
+                                      "timeout": 5000
+                                    },
+                                    "action_id": "scroll",
+                                    "action_type": "scroll",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "state": "visible",
+                                      "locator": {
+                                        "value": ".bili-dyn-share-publishing__action"
+                                      },
+                                      "timeout": 10000
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait",
+                                    "on_error": "continue"
                                   },
                                   {
                                     "params": {
@@ -2739,13 +2829,13 @@
                                 "method": "POST",
                                 "include_body": true,
                                 "trigger_locator": {
-                                  "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
+                                  "value": "bili-comments #pub button.active"
                                 },
                                 "trigger_timeout": 8000,
                                 "timeout": 8000,
                                 "trigger_retries": 1,
                                 "trigger_retry_interval": 2000,
-                                "trigger_frame_stall_policy": "fail",
+                                "trigger_frame_stall_policy": "force",
                                 "trigger_dispatch_event": true,
                                 "trigger_model_locator": {
                                   "value": "bili-comment-box:has(.brt-editor:visible)",
@@ -2953,18 +3043,30 @@
                                   },
                                   {
                                     "params": {
+                                      "state": "visible",
+                                      "locator": {
+                                        "value": "bili-comments #pub button.active"
+                                      },
+                                      "timeout": 6000
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
                                       "url_pattern": "**/x/v2/reply/add**",
                                       "pattern_type": "glob",
                                       "method": "POST",
                                       "include_body": true,
                                       "trigger_locator": {
-                                        "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
+                                        "value": "bili-comments #pub button.active"
                                       },
                                       "trigger_timeout": 8000,
                                       "timeout": 8000,
                                       "trigger_retries": 1,
                                       "trigger_retry_interval": 1500,
-                                      "trigger_frame_stall_policy": "fail",
+                                      "trigger_frame_stall_policy": "force",
                                       "trigger_dispatch_event": true,
                                       "trigger_model_locator": {
                                         "value": "bili-comment-box:has(.brt-editor:visible)",
@@ -3172,18 +3274,30 @@
                                         },
                                         {
                                           "params": {
+                                            "state": "visible",
+                                            "locator": {
+                                              "value": "bili-comments #pub button.active"
+                                            },
+                                            "timeout": 6000
+                                          },
+                                          "action_id": "wait",
+                                          "action_type": "wait",
+                                          "on_error": "continue"
+                                        },
+                                        {
+                                          "params": {
                                             "url_pattern": "**/x/v2/reply/add**",
                                             "pattern_type": "glob",
                                             "method": "POST",
                                             "include_body": true,
                                             "trigger_locator": {
-                                              "value": "bili-comment-box:has(.brt-editor:not(:empty)) #pub button"
+                                              "value": "bili-comments #pub button.active"
                                             },
                                             "trigger_timeout": 8000,
                                             "timeout": 8000,
                                             "trigger_retries": 1,
                                             "trigger_retry_interval": 1500,
-                                            "trigger_frame_stall_policy": "fail",
+                                            "trigger_frame_stall_policy": "force",
                                             "trigger_dispatch_event": true,
                                             "trigger_model_locator": {
                                               "value": "bili-comment-box:has(.brt-editor:visible)",
@@ -3514,6 +3628,29 @@
                                   },
                                   {
                                     "params": {
+                                      "locator": {
+                                        "value": ".bili-dyn-share-publishing__action"
+                                      },
+                                      "timeout": 5000
+                                    },
+                                    "action_id": "scroll",
+                                    "action_type": "scroll",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
+                                      "state": "visible",
+                                      "locator": {
+                                        "value": ".bili-dyn-share-publishing__action"
+                                      },
+                                      "timeout": 10000
+                                    },
+                                    "action_id": "wait",
+                                    "action_type": "wait",
+                                    "on_error": "continue"
+                                  },
+                                  {
+                                    "params": {
                                       "url_pattern": "**/x/dynamic/feed/create/dyn**",
                                       "pattern_type": "glob",
                                       "method": "POST",
@@ -3767,7 +3904,11 @@
                                                   "level": 3,
                                                   "title": "B站评论验证码：已发送通知并暂停30分钟等待人工处理",
                                                   "content": "工作流「参与B站抽奖」在第三方评论发布时检测到B站评论验证码（BiliWordVerify）。动态：{{oth_item.dynamicUrl}}；dynId：{{oth_item.dynId}}；评论：{{comment_text}}；处理：已发送通知并暂停30分钟等待人工处理，验证码消失后继续处理剩余动态，仍存在则停止本轮循环。",
-                                                  "channel": "both",
+                                                  "channel": "push",
+                                                  "push_config": {
+                                                    "pushme_key": "{{captcha_pushme_key}}",
+                                                    "pushme_url": "{{captcha_pushme_url}}"
+                                                  },
                                                   "dedupe_key": "bili_captcha_required_{{run_id}}",
                                                   "once_per_day": false
                                                 },
@@ -4343,6 +4484,20 @@
       "default": 15,
       "required": false,
       "description": "抽奖循环每轮结束后的冷却秒数（成功与失败都等待，用于控制节奏、降低风控）；在工作流变量里改这一项即可调节奏，0=不等待。动作的循环参数通过 {{loop_iteration_wait_seconds}} 引用它"
+    },
+    {
+      "name": "captcha_pushme_key",
+      "type": "string",
+      "default": "",
+      "required": false,
+      "description": "B站评论验证码通知的 pushme key：敏感信息，由工作流变量赋值，不要写死在动作里；留空则跳过外部推送"
+    },
+    {
+      "name": "captcha_pushme_url",
+      "type": "string",
+      "default": "",
+      "required": false,
+      "description": "B站评论验证码通知的 pushme 服务地址，由工作流变量赋值；留空使用 message-service 默认地址"
     }
   ],
   "output_vars": [],

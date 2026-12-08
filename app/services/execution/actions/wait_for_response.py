@@ -25,9 +25,11 @@ from app.models.database.workflow.models import BuiltinActionType
 from app.models.execution.action_params import WaitForResponseParams, WaitForResponseResult
 from app.models.execution.enums import (
     ElementFailureKindEnum,
+    FrameStallPolicyEnum,
     LocatorPickEnum,
     UrlPatternTypeEnum,
 )
+from app.services.RPA_browser.session.page_health import probe_frame_progress
 from app.services.execution.actions.base import (
     ActionResult,
     BaseAction,
@@ -36,6 +38,7 @@ from app.services.execution.actions.base import (
 from app.services.execution.click_guard import (
     DEEP_ELEMENT_FROM_POINT_JS,
     ClickGuardConfig,
+    ClickGuardOutcome,
     ClickOptions,
     ClickTimeoutError,
     EditorModelSnapshot,
@@ -43,6 +46,7 @@ from app.services.execution.click_guard import (
     click_diagnostics_of_error,
     dispatch_probe_of_error,
     guarded_click,
+    invalidate_frame_state,
     read_editor_model,
     resolve_budget_seconds,
     wait_bounded,
@@ -67,6 +71,9 @@ _BODY_READ_TIMEOUT_SECONDS: float = 5.0
 
 #: 验证码探测单次上限（秒）：只读 is_visible，页面冻结时自己收口
 _CAPTCHA_PROBE_TIMEOUT_SECONDS: float = 2.0
+
+#: 触发点击未产帧时激活窗口的上限（秒）：bring_to_front 本身也可能挂死
+_BRING_TO_FRONT_TIMEOUT_SECONDS: float = 2.0
 
 #: 请求观测单条 URL / 失败原因的字符上限（写进动作日志，必须有界）
 _TRACE_URL_CHARS = 300
@@ -608,6 +615,72 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
         locator = apply_pick(locator, spec, LocatorPickEnum.FIRST)
         return await read_editor_model(locator, properties)
 
+    async def _retry_trigger_after_frame_stall(
+        self,
+        target: LocatorTarget,
+        options: ClickOptions,
+        guard: ClickGuardConfig,
+        trigger_desc: str,
+        diag_logs: list[str],
+    ) -> ClickGuardOutcome | None:
+        """帧探测判「未产帧」时的兜底：激活窗口 → 复探 → 仍冻结则 force 点击一次。
+
+        Xvfb 有头 Chrome 在窗口被遮挡 / 退到后台时 rAF 会短暂停住，但页面本身
+        往往仍可交互；直接判失败会把本该发出去的评论丢掉。激活后再探测一次：
+        恢复产帧按正常点击重试，仍为 0 帧才用 ``force``（跳过 actionability，
+        不依赖 rAF）。兜底只执行一次，失败仍由调用方按原错误收口。
+        """
+        page = self.page
+        activate = getattr(page, "bring_to_front", None)
+        if activate is not None:
+            try:
+                task = asyncio.ensure_future(activate())
+                if not await wait_bounded(task, _BRING_TO_FRONT_TIMEOUT_SECONDS):
+                    logger.warning(
+                        "[WaitForResponseAction] bring_to_front 超时，直接复探: "
+                        f"{trigger_desc}"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 激活失败不改变兜底流程
+                logger.warning(
+                    f"[WaitForResponseAction] bring_to_front 失败（继续复探）: {exc}"
+                )
+
+        invalidate_frame_state(page)
+        progress = await probe_frame_progress(
+            page, window_ms=guard.frame_probe_window_ms
+        )
+        _record_diagnostic(diag_logs, f"帧停顿兜底复探: {progress.describe()}")
+        frozen = progress.renderer_frozen
+        logger.warning(
+            f"[WaitForResponseAction] 触发点击未产帧，激活窗口后复探："
+            f"{progress.describe()}，"
+            f"{'仍冻结，force 点击一次' if frozen else '页面已恢复产帧，重新点击'}: "
+            f"{trigger_desc}"
+        )
+
+        retry_guard = (
+            replace(guard, stall_policy=FrameStallPolicyEnum.FORCE)
+            if frozen
+            else guard
+        )
+        try:
+            outcome = await guarded_click(
+                page, target.locator, options, retry_guard
+            )
+        except PageFrameStalledError as exc:
+            _record_dispatch(exc, diag_logs)
+            logger.warning(
+                f"[WaitForResponseAction] 帧停顿兜底点击仍未产帧: {exc}"
+            )
+            return None
+        except ClickTimeoutError as exc:
+            _record_dispatch(exc, diag_logs)
+            logger.warning(f"[WaitForResponseAction] 帧停顿兜底点击失败: {exc}")
+            return None
+        return outcome
+
     async def _execute(self) -> ActionResult[WaitForResponseResult]:
         start_time = time.time()
 
@@ -843,7 +916,20 @@ class WaitForResponseAction(BaseAction[WaitForResponseParams]):
                             logger.warning(
                                 f"[WaitForResponseAction] 触发点击未产帧: {trigger_desc}"
                             )
-                            return _fail_action(error=str(exc), logs=[str(exc)])
+                            outcome = await self._retry_trigger_after_frame_stall(
+                                target,
+                                trigger_options,
+                                trigger_guard,
+                                trigger_desc,
+                                diag_logs,
+                            )
+                            if outcome is None:
+                                return _fail_action(
+                                    error=str(exc), logs=[str(exc)]
+                                )
+                            # 兜底点击已完成：后续「等不到响应」应按请求未发出
+                            # 处理（走 trigger_retries），而不是误报点击超时。
+                            trigger_done = True
                         except ClickTimeoutError as exc:
                             _record_dispatch(exc, diag_logs)
                             logger.warning(
