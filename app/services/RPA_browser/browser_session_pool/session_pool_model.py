@@ -179,13 +179,17 @@ class SessionInfo:
         会话实例的唯一构造入口：由 `_initialize_session` 的产物创建实例。
 
         新增初始化字段时只需改这里，避免各个创建路径漏赋值。
+        ``headless`` 参数仅为兼容旧调用点保留，实际状态以引擎为准（引擎强制 headful）。
         """
         return cls(
             playwright_instance=init_data.playwright_instance,
             browser_context=init_data.browser_context,
             browser_generator=init_data.browser_generator,
             fingerprint_params=init_data.fingerprint_params,
-            _headless=headless,
+            # 以底层引擎为准：引擎强制 headful（headless 会被目标站检测），
+            # 调用方传进来的 headless=True 只能作为告警线索，不能写进会话状态 ——
+            # 否则 /browser/info 会谎报 is_headless=true，实际却是有头。
+            _headless=init_data.playwright_instance.headless,
         )
 
     def _apply_init_data(self, init_data: InitSessionRes) -> None:

@@ -125,6 +125,23 @@ def test_build_launch_args_has_no_duplicate_switch() -> None:
     assert len(names) == len(set(names))
 
 
+def test_build_launch_args_does_not_suppress_driver_swiftshader() -> None:
+    """driver 的 --enable-unsafe-swiftshader / search-engine 开关不能被 ignore_default_args 过滤。
+
+    playwright 对「driver 默认 + 我们的 args」合并后的最终列表做精确过滤，
+    一旦写进抑制列表，我们自己的那份也会被删掉 —— --disable-gpu 时 WebGL 直接不可用。
+    """
+    args, ignore_default_args = build_launch_args(
+        ["--disable-gpu", "--no-pings"],
+        headless=False,
+        use_playwright_proxy=False,
+    )
+
+    for switch in ("--enable-unsafe-swiftshader", "--disable-search-engine-choice-screen"):
+        assert switch not in args  # 由 driver 注入，不要重复添加
+        assert switch not in ignore_default_args  # 也不要抑制（否则会把 driver 那份删掉）
+
+
 def test_drop_headless_driver_switches() -> None:
     """headless 下 driver 会重复注入的开关被剔除，其他开关保留。"""
     args = ["--mute-audio", "--hide-scrollbars", "--blink-settings=a=1", "--no-pings"]

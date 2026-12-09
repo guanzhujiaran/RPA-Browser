@@ -34,6 +34,14 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # Xvfb 启动失败（display 被占用 / 拉起异常）时依次尝试的 display 号上限：
     # :99 失败会退化为 :100、:101 …，总共最多尝试这么多个
     xvfb_max_attempts: int = 3
+    # ── 渲染 / GPU 合成（Chrome CPU 治理，2026-12）──
+    # 容器里的 Xvfb 只能提供 Mesa llvmpipe（纯软件 OpenGL）。Chrome 默认把合成器
+    # 也压在 GPU（llvmpipe）上：同一动画页实测单会话 203%~283% CPU，4 核宿主被一个
+    # 浏览器打满。只关「GPU 合成」后实测降到 52%~63%（约 4.5 倍），而 **WebGL 仍走
+    # llvmpipe**，扩展列表 / vendor / renderer 与改造前完全一致，检测面差异最小。
+    # 相比 --disable-gpu（WebGL 回落 SwiftShader、扩展列表会变），这是更保守的开关。
+    # 有真实 GPU 的调试机可设 BROWSER_DISABLE_GPU_COMPOSITING=false 回滚。
+    browser_disable_gpu_compositing: bool = True
     jwt_algorithm: str = "HS256"  # JWT算法
     jwt_expire_minutes: int = 7 * 24 * 60  # JWT过期时间（分钟），默认30分钟
     proxy_server_url: str = "http://127.0.0.1:10809"  # 可以访问外网的代理地址
@@ -170,10 +178,6 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # 默认指向 docker-compose 内部服务名；本地开发在 .env.dev 覆盖为 127.0.0.1。
     message_service_url: str = "http://be-message-service:18739"
 
-    # 服主 / 管理员 mid 列表（逗号分隔）：用户提交报错后实时推送的目标。
-    # 为空则仅落库不推送。示例：RPA_FEEDBACK_NOTIFY_MIDS=123,456
-    feedback_notify_mids: str = ""
-
     admin_base_path: str = "/api/admin/rpa"
 
     # 是否强制要求执行操作（execute，如执行工作流/定时计划）前已通过对应审批单
@@ -207,19 +211,6 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
         if self.RUNNING_MODE == ConfigRunningModeEnum.DEV:
             return "INFO"
         return "WARNING"
-
-    @property
-    def feedback_notify_mid_list(self) -> list[int]:
-        """解析 ``feedback_notify_mids``（逗号分隔）为 mid 列表；空/非法片段忽略。"""
-        raw = (self.feedback_notify_mids or "").strip()
-        if not raw:
-            return []
-        mids: list[int] = []
-        for chunk in raw.split(","):
-            chunk = chunk.strip()
-            if chunk.isdigit():
-                mids.append(int(chunk))
-        return mids
 
     # 底下是不那么重要的配置
     # 推送渠道配置（message_config）、服务标识（SERVER_NAME / SERVER_ADDRESS）、

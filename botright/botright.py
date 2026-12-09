@@ -128,6 +128,15 @@ class Botright(AsyncObject):
         # playwright_mock.launch_args.build_launch_args 负责合并「driver 的 + 这里的」为一条，
         # 并用 ignore_default_args 抑制 driver 那份，所以最终命令行里这两个开关也只出现一次。
         # fmt: off
+        # GPU / 合成策略（2026-12，Chrome CPU 治理）：
+        #   容器里的 Xvfb 只能提供 Mesa llvmpipe（纯软件 OpenGL）。**不要**在这里
+        #   加 --disable-gpu-compositing / --disable-gpu 之类的开关：GPU 合成策略由
+        #   app 层统一控制（base_engines._gpu_args，默认 --disable-gpu-compositing），
+        #   这样指纹配置与“是否降 GPU 开销”解耦，可按 profile 回滚。
+        #   实测（容器内同一动画页）：保留 GPU 合成 283% CPU；仅关合成 62.6%；
+        #   --disable-gpu 58.6%。只关合成时 WebGL 仍走 llvmpipe，扩展列表 / 渲染器
+        #   与改造前完全一致，检测面差异最小。
+        #
         # ⚠️ 渲染确定性开关已移除（renderer SIGSEGV 排查，2026-12）：
         #   --enable-surface-synchronization
         #   --run-all-compositor-stages-before-draw

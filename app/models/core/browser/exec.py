@@ -23,6 +23,23 @@ APPIMAGE_INNER_EXEC_RELATIVE_PATH = ("opt", "ungoogled-chromium", "chrome")
 # 运行期下载的 AppImage 文件名后缀（扫描「拿哪个包试挂」时用）
 APPIMAGE_FILE_SUFFIX = ".AppImage"
 
+#: 开启 ``--fingerprint`` 的 **canvas 伪装** 会导致 renderer 必崩的浏览器版本。
+#:
+#: - ``150.0.7871.186``：``--fingerprint`` 下页面调用 WebGL ``readPixels()``
+#:   （canvas >= 4x4）会 100% 崩溃渲染进程；实测崩溃点在 canvas 伪装路径
+#:   （``--disable-spoofing=canvas`` 可规避，``--disable-spoofing=gpu`` 无效）。
+#:   上游 issue：https://github.com/adryfish/fingerprint-chromium/issues/115
+#:
+#: 规避方式：**保留** ``--fingerprint=<seed>``（平台 / 硬件并发 / WebGL / audio /
+#: 字体 / clientRects 仍按种子伪装），只额外下发 ``--disable-spoofing=canvas``。
+#: 代价：canvas 哈希退回真实宿主渲染（跨 profile 相同），WebGL 等其余指纹不变。
+CANVAS_SPOOF_UNSAFE_VERSIONS: frozenset[str] = frozenset({"150.0.7871.186"})
+
+
+def disables_canvas_spoof(version: str | None) -> bool:
+    """该版本启动时是否必须关闭 canvas 伪装（规避 readPixels 崩溃）。"""
+    return (version or "").strip() in CANVAS_SPOOF_UNSAFE_VERSIONS
+
 # /proc/self/status 的 CapEff 里 CAP_SYS_ADMIN 对应的位（21）
 _CAP_SYS_ADMIN_BIT = 21
 
@@ -271,7 +288,9 @@ BrowserExecInfoModels = TypeAdapter(List[BrowserExecInfoModel])
 
 
 __all__ = [
+    "CANVAS_SPOOF_UNSAFE_VERSIONS",
     "BrowserExecInfoModel",
     "BrowserExecInfoModels",
     "can_run_appimage_directly",
+    "disables_canvas_spoof",
 ]

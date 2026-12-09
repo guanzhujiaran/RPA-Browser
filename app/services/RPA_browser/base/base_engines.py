@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, AsyncGenerator
 from playwright.async_api import BrowserContext
 from pydantic import computed_field
+from app.models.core.browser.exec import disables_canvas_spoof
 from app.models.core.browser.fingerprint import BaseFingerprintBrowserInitParams
 from app.utils.consts.browser_exe_info.browser_exec_info_utils import (
     browser_exec_info_helper,
@@ -52,7 +53,18 @@ class BaseUndetectedPlaywright:
         self._base_user_data_dir = Path(CONF.Path.user_data_dir)
         self.mid = mid
         self.browser_id = browser_id  # 如果没有提供browser_id，则生成一个
-        self.headless = headless
+        # 硬性约束：headless 必须为 False。
+        # 老 headless（--headless）与新 headless（--headless=new）都会在
+        # navigator.webdriver、window.outerWidth/outerHeight、插件列表、screenX/Y、
+        # 窗口是否受 X 管理 等维度露出与 headful 的差异，目标站可直接判定。
+        # 线上只允许 headful + Xvfb；调用方（旧客户端 / 未来的定时任务）误传 True 时
+        # 强制降级为 headful 并告警，保证「所有会话都经虚拟显示渲染」这一反检测前提。
+        if headless:
+            logger.warning(
+                "headless=True 已禁用（目标网站可检测），强制按 headful 启动: "
+                f"mid={mid}, browser_id={browser_id}"
+            )
+        self.headless = False
         # 创建用户目录结构: mid/browser_id
         user_dir = os.path.join(self.base_user_data_dir, str(self.mid))
         os.makedirs(user_dir, exist_ok=True)  # 确保用户目录存在
@@ -84,15 +96,30 @@ class BaseUndetectedPlaywright:
                 f"浏览器代理: {fingerprint_params.proxy_server or '未配置（直连）'}"
                 f"，绕过: {fingerprint_params.proxy_bypass or '无'}"
             )
-            self.default_args.extend(fingerprint_params.fp_2_args_list())
-        # 磁盘缓存上限：不设上限时长跑会话的 Default/Cache 会一路涨到 GB 级
-        # （见 docs/浏览器profile磁盘占用优化计划书.md §3.1）。
-        self.default_args.extend(self._disk_cache_args())
-        # 真实版本是权威键（决定启动哪个 AppImage）；UA 只用于兼容没回填真实版本的历史行
+        # 真实版本是权威键（决定启动哪个 AppImage）；UA 只用于兼容没回填真实版本的历史行。
+        # 必须在 fp_2_args_list 之前解析：部分版本的规避开关要在启动参数里追加。
         browser_exec_info = await browser_exec_info_helper.get_exec_info(
             real_version=fingerprint_params.fingerprint_real_version,
             ua=fingerprint_params.patchright_browser_ua,
         )
+        if fingerprint_params:
+            self.default_args.extend(fingerprint_params.fp_2_args_list())
+        if disables_canvas_spoof(browser_exec_info.full_version):
+            # issue #115：150 的 canvas 伪装会让 WebGL readPixels(>=4x4) 必崩 renderer。
+            # 只关 canvas 伪装、**保留 --fingerprint 种子**：平台 / 硬件并发 / WebGL
+            # vendor-renderer / audio / 字体 / clientRects 仍按种子伪装，代价只有
+            # canvas 哈希退回宿主真实渲染（跨 profile 相同）。
+            self.default_args.append("--disable-spoofing=canvas")
+            logger.warning(
+                f"浏览器版本 {browser_exec_info.full_version} 已禁用 canvas 伪装"
+                "（--disable-spoofing=canvas）：规避 WebGL readPixels 必崩的已知问题"
+                "（fingerprint-chromium issue #115）；其余指纹伪装保持不变"
+            )
+        # 磁盘缓存上限：不设上限时长跑会话的 Default/Cache 会一路涨到 GB 级
+        # （见 docs/浏览器profile磁盘占用优化计划书.md §3.1）。
+        self.default_args.extend(self._disk_cache_args())
+        # GPU 合成策略：容器 Xvfb 只有 Mesa llvmpipe，GPU 合成会把 CPU 打满
+        self.default_args.extend(self._gpu_args())
         # 能 FUSE 挂载的环境（宿主机 / 给了 /dev/fuse + SYS_ADMIN 的容器）直接跑
         # AppImage 本体；完全没有 FUSE 时才一次性解包出 chromium 复用（见
         # scripts/initd/install_ungoogled_chromium.ensure_appimage_extracted）。
@@ -137,6 +164,28 @@ class BaseUndetectedPlaywright:
             # 浏览器已退出：异步清掉该 profile 的 HTTP 缓存（保留 Code Cache / 登录态）。
             # 不阻塞关闭链路，也不影响「缓存清理失败 → 会话回收照样成功」的语义。
             ProfileStorageService.schedule_close_purge(self._user_data_dir)
+
+    @staticmethod
+    def _gpu_args() -> list[str]:
+        """GPU 合成策略启动参数（``BROWSER_DISABLE_GPU_COMPOSITING``，默认关闭 GPU 合成）。
+
+        为什么只关「GPU 合成」而不是 ``--disable-gpu``：容器里的 Xvfb 只能提供
+        Mesa llvmpipe（纯软件 OpenGL）。Chrome 默认把合成器也压在 llvmpipe 上，
+        同一动画页实测单会话 **203%~283% CPU**（4 核宿主被一个浏览器打满，
+        crawler 事件循环跟着被饿死）；``--disable-gpu-compositing`` 后降到
+        **52%~63%**（约 4.5 倍）。
+
+        选它而不是 ``--disable-gpu`` 的原因（检测面最小）：
+
+        - WebGL 仍走 llvmpipe，``getSupportedExtensions()`` 列表、vendor / renderer
+          与改造前**逐项一致**（``--disable-gpu`` 会回落 SwiftShader，扩展列表不同）；
+        - WebGL ``readPixels`` 输出哈希两模式一致；canvas2d 哈希会随软件合成变化一次，
+          但同一模式下稳定（指纹内核仍按 seed 输出）；
+        - Sannysoft / rebrowser / CreepJS 三站的判定与改造前完全相同。
+        """
+        if not settings.browser_disable_gpu_compositing:
+            return []
+        return ["--disable-gpu-compositing"]
 
     @staticmethod
     def _disk_cache_args() -> list[str]:

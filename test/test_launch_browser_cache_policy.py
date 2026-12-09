@@ -1,9 +1,13 @@
-"""会话启动 / 关闭链路上的磁盘缓存策略。
+"""会话启动 / 关闭链路上的浏览器参数策略。
 
-不启动真实 Chromium（太慢且依赖 AppImage），用替身验证两件事：
+不启动真实 Chromium（太慢且依赖 AppImage），用替身验证四件事：
 
 1. 启动参数必须带上 `--disk-cache-size` / `--media-cache-size`（限流）；
-2. 会话关闭（``aclose()``）后必须对该 profile 触发一次一级清理
+2. headless 必须恒为 False：新旧 headless 都可被目标站检测，一律 headful + Xvfb；
+3. GPU 合成策略：默认下发 `--disable-gpu-compositing`（容器 Xvfb 只有 Mesa llvmpipe，
+   GPU 合成实测 203%~283% CPU，仅关合成后 52%~63%，且 WebGL 扩展列表/渲染器
+   与改造前完全一致），`BROWSER_DISABLE_GPU_COMPOSITING=false` 时不下发；
+4. 会话关闭（``aclose()``）后必须对该 profile 触发一次一级清理
    （``include_code_cache=False``，保留 Code Cache 与登录态）。
 
 见 docs/浏览器profile磁盘占用优化计划书.md §3.1 / §3.2 / §5。
@@ -137,6 +141,55 @@ async def test_launch_skips_flags_when_disabled(_patched_launch, monkeypatch) ->
     flags = _FakeBotright.instances[0].flags
     assert not any(flag.startswith("--disk-cache-size=") for flag in flags)
     assert not any(flag.startswith("--media-cache-size=") for flag in flags)
+
+
+@pytest.mark.asyncio
+async def test_headless_true_is_forced_to_headful(_patched_launch) -> None:
+    """headless 必须恒为 False：新旧 headless 都可被目标站检测，一律 headful。"""
+    instance = BaseUndetectedPlaywright(mid=1, browser_id=2, headless=True)
+    assert instance.headless is False
+
+    generator = instance.launch_browser_span(_FakeFingerprintParams())
+    await generator.__anext__()
+    await generator.aclose()
+
+    fake = _FakeBotright.instances[0]
+    # 传给 botright 的必须是 False（最终 playwright launch 的 headless 来源）
+    assert fake.kwargs["headless"] is False
+    # 也不允许有任何 --headless* 开关混进命令行
+    assert not any(flag.startswith("--headless") for flag in fake.flags)
+
+
+@pytest.mark.asyncio
+async def test_launch_disables_gpu_compositing_by_default(_patched_launch, monkeypatch) -> None:
+    """默认关闭 GPU 合成：避免 Chrome 在 Xvfb 上把合成器压到 Mesa llvmpipe（4~5 倍 CPU）。"""
+    monkeypatch.setattr(settings, "browser_disable_gpu_compositing", True)
+
+    instance = BaseUndetectedPlaywright(mid=1, browser_id=2)
+    generator = instance.launch_browser_span(_FakeFingerprintParams())
+    await generator.__anext__()
+    await generator.aclose()
+
+    flags = _FakeBotright.instances[0].flags
+    assert "--disable-gpu-compositing" in flags
+    # 不能顺手把 WebGL 也禁掉：扩展列表会变，检测面差异变大
+    assert "--disable-gpu" not in flags
+
+
+@pytest.mark.asyncio
+async def test_launch_can_reenable_gpu_compositing_for_debug(
+    _patched_launch, monkeypatch
+) -> None:
+    """有真实 GPU 的调试机回滚：BROWSER_DISABLE_GPU_COMPOSITING=false 时不下发。"""
+    monkeypatch.setattr(settings, "browser_disable_gpu_compositing", False)
+
+    instance = BaseUndetectedPlaywright(mid=1, browser_id=2)
+    generator = instance.launch_browser_span(_FakeFingerprintParams())
+    await generator.__anext__()
+    await generator.aclose()
+
+    flags = _FakeBotright.instances[0].flags
+    assert "--disable-gpu-compositing" not in flags
 
 
 @pytest.mark.asyncio

@@ -164,33 +164,12 @@ class NotifyRouterPath(StrEnumAutoDoc):
     delete_notify_config = "/notify/conf/delete"
 
 
-class BrowserFeedbackRouterPath(StrEnumAutoDoc):
-    """报错反馈路由路径 - prefix: /browser"""
-
-    feedback_submit = "/feedback/submit"
-    feedback_list = "/feedback/list"
-
-
 class AdminPermissionRouterPath(StrEnumAutoDoc):
     """等级权限 / 指纹配额管理路由路径 - prefix: /api/admin/rpa（仅 root）"""
 
     permission_levels = "/permission/levels"
     permission_update = "/permission/update"
     permission_reset = "/permission/reset"
-
-
-class AdminFeedbackRouterPath(StrEnumAutoDoc):
-    """报错 / 反馈管理端路由路径 - prefix: /api/admin/rpa（管理员）
-
-    管理端对**全部用户（含未登录游客）**提交的反馈做 CRUD 与状态处理，
-    与用户侧 ``/browser/feedback/*``（按 mid 归属隔离）互不影响。
-    """
-
-    feedback_list = "/feedback/list"
-    feedback_get = "/feedback/get"
-    feedback_create = "/feedback/create"
-    feedback_update = "/feedback/update"
-    feedback_delete = "/feedback/delete"
 
 
 class AdminWorkflowRouterPath(StrEnumAutoDoc):

@@ -56,10 +56,18 @@ PLAYWRIGHT_DISABLED_FEATURES: Final[tuple[str, ...]] = (
 PLAYWRIGHT_ENABLED_FEATURES: Final[tuple[str, ...]] = ("CDPScreenshotNewSurface",)
 
 # driver 自己会重复注入两次的开关（它自身的问题），同样抑制后由我们只设置一次
-DRIVER_DUPLICATED_SWITCHES: Final[tuple[str, ...]] = (
-    "--disable-search-engine-choice-screen",
-    "--enable-unsafe-swiftshader",
-)
+#
+# ⚠️ 已清空（2026-12，WebGL / 检测面修复）：playwright 的 ``ignoreDefaultArgs``
+# 不是「只过滤 driver 默认参数」，而是对 **driver 默认 + 我们下发的 args 合并后的
+# 最终列表** 做精确字符串过滤（见 driver ``_prepareToLaunch``：
+# ``defaultArgs(...).filter(arg => ignoreDefaultArgs.indexOf(arg) === -1)``，
+# 而我们自己的 args 也被拼进了 ``defaultArgs``）。所以一旦把
+# ``--enable-unsafe-swiftshader`` 放进抑制列表，我们自己补的那份也会被一起删掉，
+# 最终命令行里该开关彻底消失：``--disable-gpu`` 时 ``getContext('webgl')`` 直接
+# 返回 null（Sannysoft 显示 "Canvas has no webgl context"），既是功能缺失也是
+# 明确的自动化指纹。这两个开关 driver 本来就会注入（chromiumSwitches /
+# _innerDefaultArgs），保持原样即可：不要重复添加，也不要抑制。
+DRIVER_DUPLICATED_SWITCHES: Final[tuple[str, ...]] = ()
 
 # headless 模式下 driver 会额外注入这几个开关（见 chromium.js 的 _innerDefaultArgs），
 # 自己再声明一份只会让最终命令行重复

@@ -92,7 +92,13 @@ class BrowserExecInfoHelper:
         return fallback
 
     async def pick_random_exec_info(self) -> BrowserExecInfoModel:
-        """从清单里随机挑一条（随机指纹的版本来源）"""
+        """从清单里随机挑一条（随机指纹的版本来源）。
+
+        注意：``150.0.7871.186`` 的 canvas 伪装会让 WebGL readPixels 崩溃
+        （fingerprint-chromium issue #115），但它仍可正常使用 ——
+        启动时按 ``CANVAS_SPOOF_UNSAFE_VERSIONS`` 追加 ``--disable-spoofing=canvas``，
+        不需要在版本选择层排除。
+        """
         return random.choice(await self.list_exec_infos())
 
     async def get_exec_info_ua_list(self) -> List[str]:
