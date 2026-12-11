@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Any, AsyncGenerator
 from playwright.async_api import BrowserContext
 from pydantic import computed_field
-from app.models.core.browser.exec import disables_canvas_spoof
 from app.models.core.browser.fingerprint import BaseFingerprintBrowserInitParams
 from app.utils.consts.browser_exe_info.browser_exec_info_utils import (
     browser_exec_info_helper,
@@ -96,25 +95,13 @@ class BaseUndetectedPlaywright:
                 f"浏览器代理: {fingerprint_params.proxy_server or '未配置（直连）'}"
                 f"，绕过: {fingerprint_params.proxy_bypass or '无'}"
             )
-        # 真实版本是权威键（决定启动哪个 AppImage）；UA 只用于兼容没回填真实版本的历史行。
-        # 必须在 fp_2_args_list 之前解析：部分版本的规避开关要在启动参数里追加。
+        # 真实版本是权威键（决定启动哪个 AppImage）；UA 只用于兼容没回填真实版本的历史行
         browser_exec_info = await browser_exec_info_helper.get_exec_info(
             real_version=fingerprint_params.fingerprint_real_version,
             ua=fingerprint_params.patchright_browser_ua,
         )
         if fingerprint_params:
             self.default_args.extend(fingerprint_params.fp_2_args_list())
-        if disables_canvas_spoof(browser_exec_info.full_version):
-            # issue #115：150 的 canvas 伪装会让 WebGL readPixels(>=4x4) 必崩 renderer。
-            # 只关 canvas 伪装、**保留 --fingerprint 种子**：平台 / 硬件并发 / WebGL
-            # vendor-renderer / audio / 字体 / clientRects 仍按种子伪装，代价只有
-            # canvas 哈希退回宿主真实渲染（跨 profile 相同）。
-            self.default_args.append("--disable-spoofing=canvas")
-            logger.warning(
-                f"浏览器版本 {browser_exec_info.full_version} 已禁用 canvas 伪装"
-                "（--disable-spoofing=canvas）：规避 WebGL readPixels 必崩的已知问题"
-                "（fingerprint-chromium issue #115）；其余指纹伪装保持不变"
-            )
         # 磁盘缓存上限：不设上限时长跑会话的 Default/Cache 会一路涨到 GB 级
         # （见 docs/浏览器profile磁盘占用优化计划书.md §3.1）。
         self.default_args.extend(self._disk_cache_args())
