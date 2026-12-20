@@ -552,6 +552,18 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     action_log_default_retention_days: int = (
         7  # 默认日志保留天数（超期由周期清理任务删除），0 表示永久保留
     )
+    # === 操作日志表空间空洞回收（actionlogrecord 的 InnoDB data_free）===
+    # DELETE 只把页标记为可复用、不缩小 .ibd；按阈值 ANALYZE + ALTER TABLE FORCE
+    # 重建表把空洞还给操作系统。默认开启（P0），所有开关可用 env 覆盖。
+    action_log_tablespace_reclaim_enabled: bool = True
+    # 回收检查最小间隔（秒）：默认每日一次；<=0 表示关闭独立间隔任务（仍随 cleanup 检查）
+    action_log_tablespace_reclaim_interval: int = 24 * 60 * 60
+    # 空洞占比阈值（%）：data_free / (data_length + data_free) * 100
+    action_log_tablespace_max_free_pct: float = 20.0
+    # 空洞绝对值阈值（GB）：小表占比高也不值得重建
+    action_log_tablespace_min_free_gb: float = 1.0
+    # DDL 等待元数据锁（MDL）的上限（秒）：宁可失败等下一次，也不长挡业务查询
+    action_log_tablespace_lock_wait_timeout: int = 30
     # 截图动作把 base64 内联进 ActionResult 的上限（字符数，0 = 不限制）。
     # 截图的 base64 会随 last_output / 步骤结果活到本次运行结束（调试模式下还会进
     # 操作日志），全页 PNG 动辄几十 MB，10 个页面同时跑会把进程堆顶起来；

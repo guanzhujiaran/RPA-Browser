@@ -9,11 +9,14 @@
  不再有独立的采集配置表。）
 """
 
+import threading
+import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import List
 
 from loguru import logger
-from sqlalchemy import case
+from sqlalchemy import case, text
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.orm import load_only
 from sqlmodel import func, select
@@ -57,6 +60,57 @@ _SUMMARY_FIELDS = (
 
 # 转成 ORM 映射属性（load_only 需要映射属性而非字符串）
 _SUMMARY_LOAD = tuple(getattr(ActionLogRecord, name) for name in _SUMMARY_FIELDS)
+
+# === 操作日志表空间空洞回收（通用机制，表名固定为日志表本身）===
+_TABLESPACE_TABLE = "actionlogrecord"
+_TABLESPACE_RECLAIM_LOCK_NAME = "rpa_action_log_tablespace_reclaim_owner"
+# 进程内非阻塞互斥 + MySQL GET_LOCK 跨连接/跨实例互斥
+_TABLESPACE_RECLAIM_PROCESS_LOCK = threading.Lock()
+# 上次检查的墙钟时间（秒），用于按 action_log_tablespace_reclaim_interval 节流
+_last_tablespace_reclaim_check_at: float = 0.0
+
+_TABLESPACE_STAT_SQL = text(
+    """
+    SELECT DATA_LENGTH AS data_bytes,
+           DATA_FREE   AS free_bytes
+    FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = :table_name
+    """
+)
+_FILE_PER_TABLE_SQL = text("SHOW VARIABLES LIKE 'innodb_file_per_table'")
+
+
+@dataclass(frozen=True, slots=True)
+class TablespaceReclaimResult:
+    """一次 actionlogrecord 表空间检查 / 回收的结果。"""
+
+    skipped_reason: str = ""
+    checked: bool = False
+    is_reclaimed: bool = False
+    data_length_bytes: int = 0
+    data_free_bytes: int = 0
+    data_free_pct: float = 0.0
+    reclaimed_bytes: int = 0
+    error: str = ""
+
+    @property
+    def is_skipped(self) -> bool:
+        return bool(self.skipped_reason) and not self.error
+
+
+def _should_reclaim_tablespace(
+    data_length_bytes: int,
+    data_free_bytes: int,
+    max_free_pct: float,
+    min_free_bytes: int,
+) -> bool:
+    """空洞占比与绝对值同时达到阈值时才值得整表重建。"""
+    if data_free_bytes <= 0:
+        return False
+    total = data_length_bytes + data_free_bytes
+    free_pct = (data_free_bytes / total * 100) if total else 0.0
+    return data_free_bytes >= min_free_bytes and free_pct >= max_free_pct
 
 
 class ActionLogCrudService:
@@ -402,10 +456,206 @@ class ActionLogCrudService:
         return deleted
 
     @staticmethod
+    async def reclaim_tablespace(
+        *, force: bool = False
+    ) -> TablespaceReclaimResult:
+        """按阈值回收 actionlogrecord 的 InnoDB 空洞（单实例、失败只告警）。
+
+        流程：``ANALYZE TABLE`` → 读 ``information_schema.TABLES`` 的
+        ``DATA_LENGTH`` / ``DATA_FREE`` → 占比与绝对值同时达阈值且
+        ``innodb_file_per_table=ON`` 时执行 ``ALTER TABLE ... FORCE``。
+        内部消化所有异常并按现有日志分级（成功 WARNING、失败 ERROR + 推送），
+        绝不向调度器抛异常。
+        """
+        global _last_tablespace_reclaim_check_at
+
+        if not settings.action_log_tablespace_reclaim_enabled:
+            return TablespaceReclaimResult(skipped_reason="表空间回收开关已关闭")
+        interval = int(settings.action_log_tablespace_reclaim_interval or 0)
+        now = time.time()
+        if (
+            not force
+            and interval > 0
+            and _last_tablespace_reclaim_check_at > 0
+            and now - _last_tablespace_reclaim_check_at < interval
+        ):
+            return TablespaceReclaimResult(
+                skipped_reason=f"距上次检查不足 {interval} 秒"
+            )
+        if not _TABLESPACE_RECLAIM_PROCESS_LOCK.acquire(blocking=False):
+            return TablespaceReclaimResult(
+                skipped_reason="进程内已有回收任务在运行"
+            )
+        try:
+            _last_tablespace_reclaim_check_at = now
+            try:
+                result = await ActionLogCrudService._reclaim_tablespace_locked()
+            except Exception as exc:  # noqa: BLE001 - 失败只告警不打断调度
+                result = TablespaceReclaimResult(
+                    checked=True,
+                    error=f"{exc.__class__.__name__}: {exc}",
+                )
+            if result.error:
+                logger.error(
+                    f"[ActionLog] actionlogrecord 表空间回收失败：{result.error}"
+                )
+                await ActionLogCrudService._push_tablespace_reclaim_alert(result)
+            elif result.checked:
+                logger.warning(
+                    f"[ActionLog] actionlogrecord 表空间检查完成："
+                    f"data_length={result.data_length_bytes} "
+                    f"data_free={result.data_free_bytes} "
+                    f"free_pct={result.data_free_pct:.1f}% "
+                    f"reclaimed={result.reclaimed_bytes} "
+                    f"is_reclaimed={result.is_reclaimed} "
+                    f"skip_reason={result.skipped_reason or '-'}"
+                )
+            else:
+                logger.info(
+                    f"[ActionLog] actionlogrecord 表空间回收跳过："
+                    f"{result.skipped_reason or '-'}"
+                )
+            return result
+        finally:
+            _TABLESPACE_RECLAIM_PROCESS_LOCK.release()
+
+    @staticmethod
+    async def _reclaim_tablespace_locked() -> TablespaceReclaimResult:
+        """在进程锁内执行回收；跨实例用 MySQL GET_LOCK 再互斥一次。"""
+        min_free_bytes = int(
+            float(settings.action_log_tablespace_min_free_gb or 0) * (1024**3)
+        )
+        max_free_pct = float(settings.action_log_tablespace_max_free_pct or 0)
+        lock_wait_timeout = max(
+            1, int(settings.action_log_tablespace_lock_wait_timeout or 30)
+        )
+        async with DatabaseSessionManager.engine.connect() as conn:
+            got_lock = (
+                await conn.execute(
+                    text("SELECT GET_LOCK(:name, 0)"),
+                    {"name": _TABLESPACE_RECLAIM_LOCK_NAME},
+                )
+            ).scalar()
+            await conn.commit()
+            if not got_lock:
+                return TablespaceReclaimResult(
+                    skipped_reason="其他实例正在回收 actionlogrecord 表空间"
+                )
+            try:
+                await conn.execute(text(f"ANALYZE TABLE `{_TABLESPACE_TABLE}`"))
+                await conn.commit()
+                row = (
+                    await conn.execute(
+                        _TABLESPACE_STAT_SQL,
+                        {"table_name": _TABLESPACE_TABLE},
+                    )
+                ).mappings().first()
+                await conn.commit()
+                if row is None:
+                    return TablespaceReclaimResult(
+                        checked=True, skipped_reason="表不存在"
+                    )
+                data_length = int(row["data_bytes"] or 0)
+                data_free = int(row["free_bytes"] or 0)
+                total = data_length + data_free
+                free_pct = (data_free / total * 100) if total else 0.0
+                if not _should_reclaim_tablespace(
+                    data_length, data_free, max_free_pct, min_free_bytes
+                ):
+                    return TablespaceReclaimResult(
+                        checked=True,
+                        data_length_bytes=data_length,
+                        data_free_bytes=data_free,
+                        data_free_pct=free_pct,
+                        skipped_reason=(
+                            f"空洞 {free_pct:.1f}% / "
+                            f"{data_free / (1024**3):.2f}GB 未达阈值"
+                            f"（{max_free_pct}% / "
+                            f"{min_free_bytes / (1024**3):.2f}GB）"
+                        ),
+                    )
+                fpt_rows = (await conn.execute(_FILE_PER_TABLE_SQL)).all()
+                await conn.commit()
+                if not fpt_rows or str(fpt_rows[0][1]).upper() != "ON":
+                    return TablespaceReclaimResult(
+                        checked=True,
+                        data_length_bytes=data_length,
+                        data_free_bytes=data_free,
+                        data_free_pct=free_pct,
+                        skipped_reason="innodb_file_per_table=OFF，重建不会释放磁盘",
+                    )
+                await conn.execute(
+                    text(f"SET SESSION lock_wait_timeout = {lock_wait_timeout}")
+                )
+                await conn.commit()
+                started_at = time.perf_counter()
+                await conn.execute(
+                    text(f"ALTER TABLE `{_TABLESPACE_TABLE}` FORCE")
+                )
+                await conn.commit()
+                elapsed = time.perf_counter() - started_at
+                after = (
+                    await conn.execute(
+                        _TABLESPACE_STAT_SQL,
+                        {"table_name": _TABLESPACE_TABLE},
+                    )
+                ).mappings().first()
+                await conn.commit()
+                after_total = 0
+                if after is not None:
+                    after_total = int(after["data_bytes"] or 0) + int(
+                        after["free_bytes"] or 0
+                    )
+                reclaimed = max(0, total - after_total) if after is not None else 0
+                logger.warning(
+                    f"[ActionLog] ALTER TABLE `{_TABLESPACE_TABLE}` FORCE 完成，"
+                    f"耗时 {elapsed:.2f}s，回收 {reclaimed / (1024**3):.2f}GB"
+                )
+                return TablespaceReclaimResult(
+                    checked=True,
+                    is_reclaimed=True,
+                    data_length_bytes=data_length,
+                    data_free_bytes=data_free,
+                    data_free_pct=free_pct,
+                    reclaimed_bytes=reclaimed,
+                )
+            finally:
+                try:
+                    await conn.execute(
+                        text("SELECT RELEASE_LOCK(:name)"),
+                        {"name": _TABLESPACE_RECLAIM_LOCK_NAME},
+                    )
+                    await conn.commit()
+                except Exception as exc:  # noqa: BLE001 释放锁失败不掩盖主结果
+                    logger.warning(f"[ActionLog] 释放表空间回收锁失败：{exc}")
+
+    @staticmethod
+    async def _push_tablespace_reclaim_alert(
+        result: TablespaceReclaimResult,
+    ) -> None:
+        """回收失败推送告警；推送自身失败只记 WARNING。"""
+        try:
+            from app.services.message.push_msg import send_error
+
+            await send_error(
+                content=(
+                    "actionlogrecord 表空间回收失败\n"
+                    f"data_length={result.data_length_bytes} "
+                    f"data_free={result.data_free_bytes} "
+                    f"free_pct={result.data_free_pct:.1f}% "
+                    f"error={result.error}"
+                ),
+                subject="操作日志表空间回收失败",
+            )
+        except Exception as exc:  # noqa: BLE001 推送失败不影响调度
+            logger.warning(f"[ActionLog] 表空间回收告警推送失败：{exc}")
+
+    @staticmethod
     async def cleanup() -> int:
-        """周期清理总入口：先按时间窗口删除过期日志，再执行固定行数上限。"""
+        """周期清理总入口：过期清理 → 行数上限 → 表空间空洞回收。"""
         expired = await ActionLogCrudService.cleanup_expired()
         capped = await ActionLogCrudService.enforce_row_cap()
+        await ActionLogCrudService.reclaim_tablespace()
         return expired + capped
 
 

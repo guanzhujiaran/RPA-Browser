@@ -96,6 +96,24 @@ def register_background_tasks():
         coalesce=True,
     )
 
+    # 操作日志表空间空洞回收 - 每 action_log_tablespace_reclaim_interval 秒（默认 24h）
+    # DELETE 不缩 .ibd，按 data_free 占比/绝对值阈值重建 actionlogrecord 表；
+    # 独立 interval job 的首跑在 interval 之后，不随启动触发；cleanup 末尾也会
+    # 按同一节流/互斥检查一次，两个入口不会并发执行。
+    if (
+        settings.action_log_tablespace_reclaim_enabled
+        and settings.action_log_tablespace_reclaim_interval > 0
+    ):
+        scheduler_manager_ist.add_interval_job(
+            func=action_log_crud_svr.reclaim_tablespace,
+            seconds=settings.action_log_tablespace_reclaim_interval,
+            id="action_log_tablespace_reclaim",
+            name="操作日志表空间空洞回收",
+            misfire_grace_time=None,
+            max_instances=1,
+            coalesce=True,
+        )
+
     # 资源记录容量清理 - 每 resource_record_cleanup_interval 秒执行一次（默认 24h）
     # 去重记录只增不减，按 last_processed_at 从旧到新删除超过
     # resource_record_max_rows（默认 200 万行）的记录，防止磁盘被历史去重数据占满。
