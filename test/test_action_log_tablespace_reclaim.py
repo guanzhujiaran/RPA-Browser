@@ -105,9 +105,7 @@ class _FakeConn:
 def _patch_engine(monkeypatch, conn: _FakeConn):
     fake_engine = mock.Mock()
     fake_engine.connect = mock.Mock(return_value=conn)
-    monkeypatch.setattr(
-        action_log_crud.DatabaseSessionManager, "engine", fake_engine, raising=False
-    )
+    monkeypatch.setattr(action_log_crud, "engine", fake_engine)
 
 
 def test_threshold_requires_both_pct_and_absolute_size():
@@ -124,9 +122,7 @@ def test_threshold_requires_both_pct_and_absolute_size():
 async def test_disabled_switch_skips_without_touching_db(monkeypatch):
     monkeypatch.setattr(settings, "action_log_tablespace_reclaim_enabled", False)
     engine = mock.Mock()
-    monkeypatch.setattr(
-        action_log_crud.DatabaseSessionManager, "engine", engine, raising=False
-    )
+    monkeypatch.setattr(action_log_crud, "engine", engine)
     result = await ActionLogCrudService.reclaim_tablespace(force=True)
     assert result.is_skipped
     engine.connect.assert_not_called()

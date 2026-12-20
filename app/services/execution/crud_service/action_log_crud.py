@@ -29,7 +29,7 @@ from app.models.database.log.models import (
 )
 from app.models.log.models import ActionLogStatsItem, ActionLogStatsResponse
 from app.utils.db_retention import trim_table_to_row_cap
-from app.utils.depends.session_manager import DatabaseSessionManager
+from app.utils.depends.session_manager import DatabaseSessionManager, engine
 
 
 # 列表 / 链路查询只加载的轻量字段：排除 params/result_data/variables/logs 等大 JSON 列。
@@ -529,7 +529,7 @@ class ActionLogCrudService:
         lock_wait_timeout = max(
             1, int(settings.action_log_tablespace_lock_wait_timeout or 30)
         )
-        async with DatabaseSessionManager.engine.connect() as conn:
+        async with engine.connect() as conn:
             got_lock = (
                 await conn.execute(
                     text("SELECT GET_LOCK(:name, 0)"),
