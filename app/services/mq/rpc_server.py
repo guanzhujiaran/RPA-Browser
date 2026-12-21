@@ -23,6 +23,8 @@ RPA-Browser 作为 RPC 服务端，暴露 `get_resource_detail` 方法，供 be-
 `start()` / `stop()` 管理（RPA 非 FastStream FastAPI 应用，不走 include_router）。
 """
 
+import logging
+
 from faststream.rabbit import RabbitBroker
 from loguru import logger
 from sqlalchemy import func, select
@@ -79,7 +81,11 @@ from app.services.approval_service import (
 )
 
 # RPA RPC 服务端 broker（RabbitBroker，默认 exchange，routing_key 即队列名）
-broker = RabbitBroker(settings.rabbitmq_url)
+# 与 action_log_consumer 同理：faststream.access.* 不继承业务日志级别，显式收敛。
+_BROKER_LOG_LEVEL = (
+    logging.INFO if settings.effective_log_level == "DEBUG" else logging.WARNING
+)
+broker = RabbitBroker(settings.rabbitmq_url, log_level=_BROKER_LOG_LEVEL)
 
 
 # ---------------------------------------------------------------------------

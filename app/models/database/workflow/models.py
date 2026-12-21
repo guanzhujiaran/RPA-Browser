@@ -361,6 +361,11 @@ class UserWorkflow(CommunityResourceBase, table=True):
             "成功也记、payload 不截断），与 log_enabled 独立——debug 隐含开启"
         ),
     )
+    #: 调试模式到期时间：仅在 log_debug 由非 True → True 时写入 now + N 天；
+    #: 到期由每日 04:00 清理任务归零。None = 未开启 / 不自动关闭。
+    log_debug_until: NaiveDatetime | None = Field(
+        default=None, description="调试模式到期时间（到期后自动关闭 log_debug）"
+    )
     # === 重启恢复开关（默认关闭：恢复是「至少一次」语义，可能重复外部副作用） ===
     resume_on_restart: bool = Field(
         default=False,

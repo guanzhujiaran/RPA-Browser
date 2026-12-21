@@ -22,10 +22,12 @@ from typing import Any
 
 from loguru import logger
 
+from app.config import settings
 from app.models.database.workflow.models import UserWorkflow
 from app.models.runtime.workflow_progress import render_loop_summaries
 from app.models.workflow.notify_flags import NotifyChannel, NotifyChannelFlags
 from app.services.RPA_browser.browser import BrowserService
+from app.services.execution.actions.notify import has_push_channel
 from app.services.message import push_msg
 from app.services.mq.rpc_notify import publish_notify
 from app.utils.depends.session_manager import DatabaseSessionManager
@@ -139,28 +141,39 @@ async def _notify_run(
             duration_ms=duration_ms,
         )
 
-        # 通道一：外部推送（未配置渠道时静默跳过）
+        # 通道一：外部推送
         # 只读全局 NotificationConfig（browser_id=None），不再按浏览器覆盖；
         # 携带 mid，由 be-message 投递侧按用户「外部推送总开关」统一拦截。
+        # per-user 为空也照发：push_msg.send(conf=None) 由 be-message 合并全局
+        # MESSAGE_CONFIG（旧版在这里直接跳过，导致 notified 永远为 0）。
         if NotifyChannel.PUSH in channels:
             try:
                 async with DatabaseSessionManager.async_session() as session:
                     config = await BrowserService(mid).get_notification_config(
                         session
                     )
-                if config:
-                    await push_msg.send(
-                        title=title,
-                        content=content,
-                        conf=config,
-                        subject=subject,
-                        mid=mid,
-                    )
-                    external_sent = True
-                else:
+                if config is None:
                     logger.info(
-                        f"[WorkflowRunner] 未配置外部推送，跳过: run={run_id}"
+                        f"[WorkflowRunner] 用户未配置外部推送，交由 be-message 合并全局 "
+                        f"MESSAGE_CONFIG: run={run_id}, mid={mid}"
                     )
+                    if not has_push_channel(settings.message_config):
+                        logger.warning(
+                            f"[WorkflowRunner] 全局 MESSAGE_CONFIG 也无可用渠道，"
+                            f"站外通知不会送达: run={run_id}, mid={mid}"
+                        )
+                else:
+                    logger.debug(
+                        f"[WorkflowRunner] 使用用户外部推送配置: run={run_id}, mid={mid}"
+                    )
+                await push_msg.send(
+                    title=title,
+                    content=content,
+                    conf=config,
+                    subject=subject,
+                    mid=mid,
+                )
+                external_sent = True
             except Exception as exc:  # noqa: BLE001 - 通知失败绝不影响业务
                 logger.warning(
                     f"[WorkflowRunner] 外部推送异常: run={run_id}, error={exc}"

@@ -77,7 +77,7 @@ _PUSH_CHANNEL_FIELDS: tuple[str, ...] = (
 )
 
 
-def _has_push_channel(config) -> bool:
+def has_push_channel(config) -> bool:
     """动作自带的 push_config 是否至少配置了一个渠道凭据。"""
     return any(
         str(getattr(config, name, "") or "").strip()
@@ -163,7 +163,7 @@ class NotifyAction(BaseAction[NotifyParams]):
             try:
                 config = p.push_config
                 if config is not None:
-                    if _has_push_channel(config):
+                    if has_push_channel(config):
                         logger.info(
                             f"[NotifyAction] 使用动作自带推送配置: mid={mid}"
                         )
@@ -184,7 +184,7 @@ class NotifyAction(BaseAction[NotifyParams]):
                         # 生产库 notificationconfig 可能整表为空（用户从未配置），
                         # 此时用部署级的全局推送渠道兜底，保证告警能发出去。
                         global_config = settings.message_config
-                        if _has_push_channel(global_config):
+                        if has_push_channel(global_config):
                             config = global_config
                             logger.info(
                                 f"[NotifyAction] 无 per-user 通知配置，"

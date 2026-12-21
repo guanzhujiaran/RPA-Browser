@@ -349,6 +349,11 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # 单个 SSE 订阅者运行消息队列的字节预算（0 = 只看条数）：慢消费者超预算丢最旧帧。
     workflow_run_log_queue_max_bytes: int = 8 * 1024 * 1024
 
+    # ── 调试模式自动关闭（工作流级 log_debug，见 docs/长跑运行内存加固计划书.md §6）──
+    # 开启 N 天后自动关闭；0 = 不自动关闭。只在 log_debug 由非 True → True 时写入
+    # 截止时间，编辑工作流不会续期（不用 updated_at 判定）。
+    workflow_log_debug_max_days: int = Field(default=3, ge=0, le=365)
+
     # ── 容错失败熔断（on_error=continue 的容忍上限）──
     # 一次运行里「被 on_error=continue 跳过」的失败步骤数达到该阈值时，即使顶层步骤
     # 全部成功，也把运行结论降级为 failed：避免「跑了 200 条、失败 190 条、结论成功」

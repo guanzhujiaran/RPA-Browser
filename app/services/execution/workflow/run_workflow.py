@@ -64,6 +64,17 @@ from app.services.execution.workflow.precheck import (
 from app.services.execution.workflow_progress import WorkflowRunProgressReporter
 
 
+def effective_log_debug(workflow: UserWorkflow, now: datetime | None = None) -> bool:
+    """本次运行是否真的启用调试模式（过期按 False，见计划书 §6.3）。
+
+    双重判据：开关本身为真，且未设置到期时间或尚未到期。到期时间由 CRUD 在
+    `log_debug` 非 True → True 时写入，编辑工作流不会续期。
+    """
+    until = getattr(workflow, "log_debug_until", None)
+    now = now or datetime.now()
+    return bool(workflow.log_debug) and (until is None or until > now)
+
+
 def _resolve_run_counts(
     *, results_data: list[dict[str, Any]], progress_success: int, progress_failed: int
 ) -> tuple[int, int, int]:
@@ -611,6 +622,13 @@ async def run_workflow(
         # 可在运行记录中按 execution_id（= run_id）下钻。
         # log_debug（调试模式，用户级开关）优先于总闸：开启后强制全量采集
         # （入参/结果/变量全记、成功也记、payload 不截断，见调度外壳计划书 §9.8）。
+        # 到期后按普通模式执行（执行侧双保险；清理任务只在每日 04:00 跑）。
+        if workflow.log_debug and not effective_log_debug(workflow):
+            logger.info(
+                f"[WorkflowRunner] 调试模式已过期，按普通模式执行: "
+                f"workflow={workflow.workflow_id}, run={run.run_id}, "
+                f"until={workflow.log_debug_until}"
+            )
         results = await ExecutionEngine().execute_steps(
             req,
             steps=steps,
@@ -618,7 +636,7 @@ async def run_workflow(
             browser_id=target_browser_id,
             page=page,
             workflow_log_enabled=workflow.log_enabled,
-            workflow_log_debug=workflow.log_debug,
+            workflow_log_debug=effective_log_debug(workflow),
             progress=progress_reporter,
             skip_steps=resume_step,
         )

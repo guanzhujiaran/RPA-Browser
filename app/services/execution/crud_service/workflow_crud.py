@@ -3,10 +3,14 @@
 """
 
 from typing import Any, Dict, List
-from datetime import datetime
+from datetime import datetime, timedelta
+from loguru import logger
 from sqlmodel import select
 from sqlalchemy import true, false, or_, update
 
+from bili_common.models.notify import NotifyLevelEnum
+
+from app.config import settings
 from app.models.database.workflow.models import (
     UserWorkflow,
     CompositeActionModel,
@@ -17,6 +21,15 @@ from app.models.common.exceptions.base_exception import NameAlreadyExistsExcepti
 from app.utils.depends.session_manager import DatabaseSessionManager
 from app.utils.snow_flake_gen import generate_workflow_id
 from app.models.execution.action_params import normalize_composite_action_id
+from app.services.mq.rpc_notify import publish_notify
+
+
+def _log_debug_until(enabled: bool | None) -> datetime | None:
+    """按配置计算调试模式到期时间；0 = 不自动关闭，保持 NULL。"""
+    days = int(settings.workflow_log_debug_max_days or 0)
+    if not enabled or days <= 0:
+        return None
+    return datetime.now() + timedelta(days=days)
 
 
 def merge_variables_patch(
@@ -105,6 +118,7 @@ class WorkflowCrudService:
                 notify_on_end=notify_flags.legacy_on_end,
                 log_enabled=log_enabled,
                 log_debug=log_debug,
+                log_debug_until=_log_debug_until(log_debug),
                 resume_on_restart=resume_on_restart,
                 auto_sync_upstream=auto_sync_upstream,
                 browser_ids=browser_ids,
@@ -311,6 +325,14 @@ class WorkflowCrudService:
             if log_enabled is not None:
                 model.log_enabled = log_enabled
             if log_debug is not None:
+                was_debug = bool(model.log_debug)
+                now_debug = bool(log_debug)
+                if now_debug and not was_debug:
+                    # 只有「非 True → True」才（重新）开始计时；
+                    # True → True（前端每次保存都带 true）绝不续期。
+                    model.log_debug_until = _log_debug_until(True)
+                elif was_debug and not now_debug:
+                    model.log_debug_until = None
                 model.log_debug = log_debug
             if resume_on_restart is not None:
                 model.resume_on_restart = resume_on_restart
@@ -335,6 +357,60 @@ class WorkflowCrudService:
             await session.commit()
             await session.refresh(model)
             return model
+
+    @staticmethod
+    async def disable_expired_log_debug() -> int:
+        """每日 04:00 清理到期调试模式：批量归零 + 逐条站内通知。
+
+        - 判据只看 ``log_debug_until``，不用 ``updated_at``（编辑工作流不续期）；
+        - 批量更新与通知分离：通知失败只 warning，不影响已完成的归零；
+        - 标题带日期与 workflow_id，避免被 be-message 的标题幂等吞掉。
+
+        Returns:
+            本次归零的工作流条数。
+        """
+        if int(settings.workflow_log_debug_max_days or 0) <= 0:
+            return 0
+        now = datetime.now()
+        condition = (
+            UserWorkflow.log_debug.is_(True),
+            UserWorkflow.log_debug_until.is_not(None),
+            UserWorkflow.log_debug_until <= now,
+        )
+        async with DatabaseSessionManager.async_session() as session:
+            result = await session.exec(select(UserWorkflow).where(*condition))
+            targets = [
+                (row.mid, row.name, row.workflow_id) for row in result.all()
+            ]
+            if not targets:
+                return 0
+            await session.exec(
+                update(UserWorkflow)
+                .where(*condition)
+                .values(log_debug=False, log_debug_until=None)
+            )
+            await session.commit()
+
+        date_text = now.strftime("%Y-%m-%d")
+        days = int(settings.workflow_log_debug_max_days)
+        for mid, name, workflow_id in targets:
+            try:
+                await publish_notify(
+                    mid,
+                    f"调试模式已自动关闭: {name}（{workflow_id}）- {date_text}",
+                    (
+                        f"工作流 {name}（{workflow_id}）的调试模式已开启超过 {days} 天，"
+                        f"于 {date_text} 自动关闭，操作日志恢复常规采集。"
+                    ),
+                    level=NotifyLevelEnum.IMPORTANT,
+                    jump_url="/app/rpa-browser/workflows",
+                )
+            except Exception as exc:  # noqa: BLE001 - 单条通知失败只告警
+                logger.warning(
+                    f"[WorkflowCrud] 调试模式关闭通知失败: "
+                    f"workflow={workflow_id}, mid={mid}, error={exc}"
+                )
+        return len(targets)
 
     @staticmethod
     async def delete(id: int) -> bool:

@@ -73,6 +73,36 @@ LLM 步骤仍是 `on_error: continue`，失败后进入 `on_error_branch`，
 `*_daily` 额度（本次 429 就是日额度耗尽），接上也不会减少失败；
 需要 QPS 治理时再按「每模型一个单例桶」补参数，属独立需求。
 
+## 5. 冷却降噪、分级时长与墙钟边界（2026-12-21）
+
+起因：生产单次运行打印 40 条「跳过处于冷却期的模型」WARNING，每条带完整 429/403
+原文；LLM 内部预算 = `timeout × 模型数`，但 `BaseAction` 墙钟上限 =
+`timeout × 1.5 + 1`，2 个以上模型时基类先杀，只剩 `action_timeout`，拿不到逐模型明细。
+
+### 5.1 冷却告警降噪
+
+- 同一 `(model, endpoint)` 在同一冷却窗口内只 WARNING 一次，完整错误原文只在首次
+  `_cooldown_model` 时打印，后续调用降为 DEBUG；
+- `_split_by_health` 汇总只保留「模型@端点（类别）」，不再拼完整报错；
+- `reset_model_cooldown()` 同时清空告警去重表。
+
+### 5.2 冷却时长按类别区分
+
+| 类别 | 时长 |
+|---|---|
+| `429 额度耗尽` / `402 余额不足` | 到次日 0 点（`settings.app_timezone`），最少 30 分钟 |
+| `401 鉴权失败` / `403 无权限` / `404 模型或端点不存在` | 30 分钟 |
+| 其余（不进冷却，仅兜底） | `_MODEL_COOLDOWN_SECONDS`（600s） |
+
+### 5.3 实际模型与墙钟
+
+- `_call_text` 的 `fallback_used` 改为 `response_model != params.model`，
+  兼容 `fallbacks_json` 注入的模型池；
+- `_call_structured` 的 `LLMResult.model` 从 `response_metadata` 取实际模型，不再
+  硬编码 `params.model`；
+- `LLMAction` 显式声明 `guard_wall_clock=False`（内部已有 `asyncio.wait_for` 硬上界），
+  避免基类墙钟先杀掉回退链。
+
 ## 兼容性与边界
 
 - `fallbacks` 缺省为空 → 行为与现在完全一致（单模型）；

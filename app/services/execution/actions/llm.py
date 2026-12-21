@@ -6,27 +6,35 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from typing import Any, Dict, List
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
+from bili_common.models.notify import NotifyLevelEnum
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableLambda
+from loguru import logger
 from pydantic import BaseModel, create_model, Field as PydanticField
 
-from app.services.execution.actions.base import ActionResult, BaseAction, register_action_class
-from loguru import logger
+from app.config import settings
+from app.models.database.workflow.models import BuiltinActionType
+from app.models.execution.action_param_models import _parse_model_configs
 from app.models.execution.action_params import (
     LLMModelConfig,
     LLMParams,
     LLMResult,
 )
-from app.models.execution.action_param_models import _parse_model_configs
-from app.models.database.workflow.models import BuiltinActionType
+from app.services.execution.actions.base import ActionResult, BaseAction, register_action_class
+from app.services.execution.actions.error_notify import (
+    notify_llm_event,
+    scrub_secrets as _scrub_secrets,
+)
+from app.services.message import push_msg
 
 
 # ── 动态 Pydantic 模型构建 ─────────────────────────────────
@@ -80,6 +88,10 @@ class LLMAction(BaseAction[LLMParams]):
     action_id: BuiltinActionType = BuiltinActionType.LLM
     action_type: BuiltinActionType = BuiltinActionType.LLM
     params: LLMParams
+    #: 内部已用 asyncio.wait_for 给整条回退链设硬上界（timeout × 模型数）。
+    #: 基类墙钟是 timeout × 1.5 + 1，2 个以上模型时会先杀掉动作，只剩 action_timeout，
+    #: 拿不到逐模型失败明细（见 docs/LLM模型回退计划书.md §5.3）。
+    guard_wall_clock: bool = False
 
     @classmethod
     def new_action(
@@ -109,6 +121,87 @@ class LLMAction(BaseAction[LLMParams]):
         if action_name is not None:
             kwargs["_action_name"] = action_name
         return cls(**kwargs)
+
+    async def _notify_event(
+        self,
+        *,
+        outcome: str,
+        params: LLMParams,
+        failures: list[_LLMFailure],
+        cooling: list[str] | None = None,
+        response_model: str | None = None,
+    ) -> None:
+        """组装并发送失败/降级通知；弱依赖，任何异常都不得改变 ActionResult。"""
+        if params.error_notify_channel == "off":
+            return
+        if outcome == "degraded" and not params.error_notify_degraded:
+            return
+
+        meta = self.exec_meta or {}
+        run_id = str(meta.get("execution_id") or "")
+        workflow_id = meta.get("workflow_id") or 0
+        browser_id = meta.get("browser_id") or "-"
+        action_name = str(getattr(self.metadata, "name", None) or "LLM")
+
+        workflow_name = str(workflow_id)
+        try:
+            if workflow_id:
+                from app.services.execution.crud_service import workflow_crud_svr
+
+                workflow = await workflow_crud_svr.get_by_workflow_id(int(workflow_id))
+                if workflow is not None:
+                    workflow_name = f"{workflow.name}（{workflow_id}）"
+        except Exception as exc:  # noqa: BLE001 - 弱依赖，查不到就用 workflow_id
+            logger.debug(
+                f"[LLMNotify] 查询工作流名失败，回退为 id: {workflow_id}, error={exc}"
+            )
+
+        model_chain = " → ".join(
+            f"{model}@{_endpoint_of(url)}#{index}"
+            for index, (model, url, _key) in enumerate(
+                self._model_configs(params), start=1
+            )
+        ) or "-"
+
+        lines = [
+            f"工作流：{workflow_name}",
+            f"运行记录：{run_id or '-'}",
+            f"目标浏览器：{browser_id}",
+            f"动作：LLM({action_name})",
+            f"模型链：{model_chain}",
+        ]
+        if outcome == "degraded":
+            lines.append("结果：已降级（备用模型接管）")
+            if response_model and response_model != params.model:
+                lines.append(f"实际应答模型：{response_model}")
+        else:
+            lines.append("结果：全部模型失败")
+        if cooling:
+            lines.append(f"冷却跳过：{'；'.join(cooling)}")
+        error_text = _format_llm_failures(failures, limit=8, max_length=1200)
+        if error_text:
+            lines.append(f"错误：{error_text}")
+        lines.append("提示：检查额度/Key，或补充可用备用模型")
+
+        failure = outcome == "failure"
+        try:
+            await notify_llm_event(
+                mid=self.mid,
+                channel=params.error_notify_channel,
+                level=NotifyLevelEnum.URGENT if failure else NotifyLevelEnum.IMPORTANT,
+                subject=(
+                    push_msg.PushSubject.FAILURE
+                    if failure
+                    else push_msg.PushSubject.WARNING
+                ),
+                title=f"LLM 动作{'失败' if failure else '降级'}: {action_name}",
+                content="\n".join(lines),
+                dedupe_key=f"{workflow_id}|{action_name}|{outcome}",
+                cooldown_seconds=params.error_notify_cooldown_seconds,
+                run_id=run_id or None,
+            )
+        except Exception as exc:  # noqa: BLE001 - 双保险：通知绝不冒泡
+            logger.warning(f"[LLMNotify] 通知异常（已忽略）: mid={self.mid}, error={exc}")
 
     async def _execute(self) -> ActionResult[LLMResult]:
         start_time = time.time()
@@ -144,6 +237,7 @@ class LLMAction(BaseAction[LLMParams]):
         # 回退链上下文：先声明再进 try，保证任何分支（含超时）都能安全引用
         failures: list[_LLMFailure] = []
         configs: list[tuple[str, str, str]] = []
+        cooling: list[str] = []
         budget_seconds = 0.0
         try:
             # 先剔除处于失败冷却期的模型（欠费 / 密钥失效 / 模型下线 / 当日额度耗尽）。
@@ -152,16 +246,19 @@ class LLMAction(BaseAction[LLMParams]):
                 self._model_configs(validated_params)
             )
             if cooling:
-                logger.warning(
-                    f"[LLMAction] 跳过处于冷却期的模型：{'；'.join(cooling)}"
-                )
+                _log_cooling(cooling)
             if not configs:
                 error = (
                     "所有 LLM 模型均处于失败冷却期（401/402/403/404/当日额度耗尽），"
-                    f"本次直接跳过调用，{int(_MODEL_COOLDOWN_SECONDS)}s 后自动重试："
-                    f"{'；'.join(cooling)}"
+                    f"本次直接跳过调用，冷却结束后自动重试：{'；'.join(cooling)}"
                 )
                 logger.error(f"[LLMAction] {error}")
+                await self._notify_event(
+                    outcome="failure",
+                    params=validated_params,
+                    failures=failures,
+                    cooling=cooling,
+                )
                 return ActionResult(
                     success=False,
                     error=error,
@@ -195,6 +292,17 @@ class LLMAction(BaseAction[LLMParams]):
                 call = self._call_text(runnable, messages, validated_params)
             result = await asyncio.wait_for(call, timeout=budget_seconds)
 
+            # 成功但「换过模型 / 有模型失败 / 有模型被冷却跳过」都是降级，
+            # 默认只留日志；用户打开 error_notify_degraded 才会发通知。
+            actual_model = getattr(result, "model", None) or validated_params.model
+            if cooling or failures or actual_model != validated_params.model:
+                await self._notify_event(
+                    outcome="degraded",
+                    params=validated_params,
+                    failures=failures,
+                    cooling=cooling,
+                    response_model=actual_model,
+                )
             return ActionResult(
                 success=True,
                 data=result,
@@ -212,6 +320,12 @@ class LLMAction(BaseAction[LLMParams]):
             logger.error(f"[LLMAction] {error}")
             if failures:
                 error = f"{error}；已失败模型：{_format_llm_failures(failures)}"
+            await self._notify_event(
+                outcome="failure",
+                params=validated_params,
+                failures=failures,
+                cooling=cooling,
+            )
             return ActionResult(
                 success=False,
                 error=error,
@@ -233,6 +347,12 @@ class LLMAction(BaseAction[LLMParams]):
                     f"{_format_llm_failures(failures)}"
                 )
                 logger.error(f"[LLMAction] 模型回退链全部失败: {error}")
+            await self._notify_event(
+                outcome="failure",
+                params=validated_params,
+                failures=failures,
+                cooling=cooling,
+            )
             return ActionResult(
                 success=False,
                 error=error,
@@ -312,8 +432,10 @@ class LLMAction(BaseAction[LLMParams]):
             if state is None:
                 active.append((model, server_url, _api_key))
             else:
-                kind, message = state
-                cooling.append(f"{model}@{endpoint}（{kind}：{message}）")
+                kind, _message = state
+                # 只保留「模型@端点（类别）」：完整错误原文只在首次 _cooldown_model
+                # 打印，冷却跳过每轮都刷 WARNING 会把容器日志淹没。
+                cooling.append(f"{model}@{endpoint}（{kind}）")
         return active, cooling
 
     def _build_runnable(
@@ -393,11 +515,12 @@ class LLMAction(BaseAction[LLMParams]):
                 f"疑似把思维链/说明整段当成答案输出，已按失败处理以便回退"
             )
         response_model = ai_message.response_metadata.get("model_name", params.model)
-        # 尽力而为的启发式：应答模型名与主模型不一致 → 说明用到了备用模型
-        fallback_used = bool(params.fallbacks) and response_model != params.model
+        # 尽力而为的启发式：应答模型名与请求模型不一致 → 说明用到了备用模型。
+        # 不能只看 params.fallbacks：生产用 fallbacks_json 注入模型池，旧口径恒为 false。
+        fallback_used = response_model != params.model
         if fallback_used:
             logger.info(
-                f"[LLMAction] 主模型 {params.model} 失败，已回退到 {response_model}"
+                f"[LLMAction] 请求模型 {params.model} 未应答，实际由 {response_model} 接管"
             )
 
         return LLMResult(
@@ -425,11 +548,17 @@ class LLMAction(BaseAction[LLMParams]):
                 ai_result, "usage_metadata", getattr(ai_result, "response_metadata", {})
             )
         )
+        response_meta = getattr(ai_result, "response_metadata", None) or {}
+        if not isinstance(response_meta, dict):
+            response_meta = {}
+        response_model = (
+            response_meta.get("model_name") or response_meta.get("model") or params.model
+        )
 
         return LLMResult(
             content=content_text,
             role="assistant",
-            model=params.model,
+            model=response_model,
             usage=usage,
             is_structured=True,
             structured_data=structured_data,
@@ -489,28 +618,12 @@ _LLM_ERROR_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("超时", ("timeout", "timed out", "read timeout")),
 )
 
-#: 常见密钥形态（日志/通知里一律脱敏）
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"sk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
-    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"), r"\1***"),
-    (re.compile(r"(?i)(api[_-]?key[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]{8,}"), r"\1***"),
-)
-
-
 def _endpoint_of(server_url: str | None) -> str:
     """取端点标识（host:port），不把完整 URL/query 带进通知。"""
     if not server_url:
         return "-"
     parsed = urlparse(server_url if "://" in server_url else f"http://{server_url}")
     return parsed.netloc or server_url
-
-
-def _scrub_secrets(text: str) -> str:
-    """把错误文本里的密钥打码（异常里偶尔会带出 Authorization / api_key）。"""
-    cleaned = text
-    for pattern, replacement in _SECRET_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    return cleaned
 
 
 def _classify_llm_error(exc: BaseException) -> str:
@@ -574,19 +687,29 @@ def _classify_llm_error(exc: BaseException) -> str:
 #: key = f"{model}@{endpoint}", value = (monotonic 截止时间, 错误类别, 错误摘要)
 _MODEL_COOLDOWN: dict[str, tuple[float, str, str]] = {}
 
-#: 冷却时长（秒）：额度耗尽通常按天恢复，但冷却过长会让「刚充值」也继续被跳过，
-#: 10 分钟是「足够省掉一大批重复调用、又能较快自愈」的折中。
+#: 兜底冷却时长（秒）：不属于「按类别分级」的致命错误用它。
 _MODEL_COOLDOWN_SECONDS = 600.0
 
 #: 命中即冷却的错误类别
 _COOLDOWN_KINDS: frozenset[str] = frozenset(
     {"401 鉴权失败", "402 余额不足", "403 无权限", "404 模型或端点不存在", "429 额度耗尽"}
 )
+#: 额度耗尽按天恢复：冷却到次日 0 点，但至少 30 分钟（刚充值时不会锁死太久）
+_DAILY_QUOTA_KINDS: frozenset[str] = frozenset({"429 额度耗尽", "402 余额不足"})
+#: 鉴权 / 无权限 / 模型下线：固定 30 分钟
+_AUTH_KINDS: frozenset[str] = frozenset(
+    {"401 鉴权失败", "403 无权限", "404 模型或端点不存在"}
+)
+_MIN_AUTH_COOLDOWN_SECONDS = 30 * 60.0
+
+#: 已告警过的冷却项：key -> monotonic 截止时间（同一窗口内只 WARNING 一次）
+_COOLDOWN_WARNED: dict[str, float] = {}
 
 
 def reset_model_cooldown() -> None:
-    """清空模型冷却表（测试与「配置变更后立即重试」用）"""
+    """清空模型冷却表与告警去重表（测试与「配置变更后立即重试」用）"""
     _MODEL_COOLDOWN.clear()
+    _COOLDOWN_WARNED.clear()
 
 
 def _cooldown_key(model: str, endpoint: str) -> str:
@@ -606,19 +729,68 @@ def _cooling_state(model: str, endpoint: str) -> tuple[str, str] | None:
     return kind, message
 
 
+def _cooldown_seconds(kind: str) -> float:
+    """按错误类别决定冷却窗口（秒），见 docs/LLM模型回退计划书.md §5.2。"""
+    if kind in _DAILY_QUOTA_KINDS:
+        try:
+            tz = ZoneInfo(settings.app_timezone)
+        except Exception:  # noqa: BLE001 - 时区配置错误不能阻塞冷却
+            tz = None
+        now = datetime.now(tz) if tz is not None else datetime.now()
+        next_midnight = (now + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return max((next_midnight - now).total_seconds(), _MIN_AUTH_COOLDOWN_SECONDS)
+    if kind in _AUTH_KINDS:
+        return _MIN_AUTH_COOLDOWN_SECONDS
+    return _MODEL_COOLDOWN_SECONDS
+
+
 def _cooldown_model(model: str, endpoint: str, kind: str, message: str) -> None:
-    """把模型标记为短路状态；非致命类别直接忽略"""
+    """把模型标记为短路状态；非致命类别直接忽略。
+
+    完整错误原文只在**首次**进入冷却时 WARNING，后续同键命中降为 DEBUG：
+    一次运行几十次失败都带完整 429/403 原文会淹没容器日志。
+    """
     if kind not in _COOLDOWN_KINDS:
         return
-    _MODEL_COOLDOWN[_cooldown_key(model, endpoint)] = (
-        time.monotonic() + _MODEL_COOLDOWN_SECONDS,
-        kind,
-        message,
-    )
-    logger.warning(
-        f"[LLMAction] 模型 {model}@{endpoint} 命中 {kind}，"
-        f"本次运行内冷却 {_MODEL_COOLDOWN_SECONDS:.0f}s（后续调用直接跳过）"
-    )
+    key = _cooldown_key(model, endpoint)
+    first = _cooling_state(model, endpoint) is None
+    duration = _cooldown_seconds(kind)
+    _MODEL_COOLDOWN[key] = (time.monotonic() + duration, kind, message)
+    if first:
+        logger.warning(
+            f"[LLMAction] 模型 {model}@{endpoint} 命中 {kind}，"
+            f"冷却 {duration:.0f}s：{message}"
+        )
+    else:
+        logger.debug(
+            f"[LLMAction] 模型 {model}@{endpoint} 再次命中 {kind}，"
+            f"冷却延长至 {duration:.0f}s"
+        )
+
+
+def _log_cooling(cooling: list[str]) -> None:
+    """冷却跳过告警降噪：同一 (model, endpoint) 一个冷却窗口内只 WARNING 一次。"""
+    if not cooling:
+        return
+    now = time.monotonic()
+    fresh: list[str] = []
+    repeated: list[str] = []
+    for entry in cooling:
+        key = entry.split("（", 1)[0]
+        if _COOLDOWN_WARNED.get(key, 0.0) > now:
+            repeated.append(entry)
+            continue
+        fresh.append(entry)
+        item = _MODEL_COOLDOWN.get(key)
+        _COOLDOWN_WARNED[key] = item[0] if item else now + _MODEL_COOLDOWN_SECONDS
+    if fresh:
+        logger.warning(f"[LLMAction] 跳过处于冷却期的模型：{'；'.join(fresh)}")
+    if repeated:
+        logger.debug(
+            f"[LLMAction] 跳过处于冷却期的模型（已告警过）：{'；'.join(repeated)}"
+        )
 
 
 def _format_llm_failures(

@@ -75,6 +75,9 @@ class WorkflowDetailResponse(UpstreamSyncFields):
     )
     log_enabled: bool | None = None
     log_debug: bool | None = None
+    log_debug_until: datetime | None = Field(
+        default=None, description="调试模式到期时间（到期自动关闭，前端可选展示）"
+    )
     resume_on_restart: bool = False
     browser_ids: list[int] | None = Field(
         default=None, description="执行目标浏览器ID列表；为空=单浏览器"
@@ -149,6 +152,9 @@ class WorkflowListItemResponse(UpstreamSyncFields):
     )
     log_enabled: bool | None = None
     log_debug: bool | None = None
+    log_debug_until: datetime | None = Field(
+        default=None, description="调试模式到期时间（到期自动关闭，前端可选展示）"
+    )
     resume_on_restart: bool = False
     browser_ids: list[int] | None = Field(
         default=None, description="执行目标浏览器ID列表；为空=单浏览器"

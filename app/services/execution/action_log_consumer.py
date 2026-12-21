@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from faststream.rabbit import RabbitBroker, RabbitQueue
 from loguru import logger
@@ -37,7 +38,12 @@ from app.models.database.log.models import ActionLogRecord, ActionLogStatusEnum
 from app.services.execution.crud_service import action_log_crud_svr
 
 # 日志消费 broker（独立于 RPC 服务端 broker，普通 RabbitBroker）
-broker = RabbitBroker(settings.rabbitmq_url)
+# faststream.access.* 自带 StreamHandler 且 propagate=False，绕过了 logging_setup 的
+# 级别控制；不在 broker 上设级别，每条消息都会打一行 Received/Processed（生产 24h 1 万行）。
+_BROKER_LOG_LEVEL = (
+    logging.INFO if settings.effective_log_level == "DEBUG" else logging.WARNING
+)
+broker = RabbitBroker(settings.rabbitmq_url, log_level=_BROKER_LOG_LEVEL)
 
 _LOG_QUEUE = RabbitQueue(
     ACTION_LOG_QUEUE_NAME,

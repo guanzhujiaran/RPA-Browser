@@ -1150,6 +1150,27 @@ class LLMParams(BaseActionParams):
         ),
     )
 
+    # ── 失败/降级通知（默认关闭；开关在动作参数里，见 docs/通知动作与运行告警计划书.md §F）──
+    error_notify_channel: Literal["off", "inbox", "push", "both"] = Field(
+        default="off",
+        description=(
+            "失败/降级通知通道：off=不发（默认）/inbox=仅站内/push=仅站外/both=双通道；"
+            "最终失败必发，降级需同时打开 error_notify_degraded"
+        ),
+    )
+    error_notify_degraded: bool = Field(
+        default=False,
+        description=(
+            "调用成功但发生降级时是否通知（备用模型接管 / 部分模型失败 / 有模型被冷却跳过）"
+        ),
+    )
+    error_notify_cooldown_seconds: int = Field(
+        default=1800,
+        ge=0,
+        le=86400,
+        description="同一工作流+动作+通知类别的进程内去重窗口（秒）；0=不去重",
+    )
+
     @field_validator("fallbacks", mode="before")
     @classmethod
     def _coerce_fallbacks(cls, value: Any):

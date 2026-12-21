@@ -170,6 +170,43 @@ class TestNotifyRunChannels:
         assert counter == {"inbox": 0, "push": 1}
         assert sent is True
 
+    def test_push_without_per_user_config_uses_global(self, monkeypatch):
+        """per-user 配置为空也照发：conf=None 交给 be-message 合并全局 MESSAGE_CONFIG。"""
+        seen: dict[str, Any] = {}
+
+        class _NoConfigBrowserService:
+            def __init__(self, mid: int):
+                self.mid = mid
+
+            async def get_notification_config(self, session: Any) -> None:
+                return None
+
+        async def fake_publish_notify(*args, **kwargs) -> bool:
+            return True
+
+        async def fake_push_send(**kwargs) -> None:
+            seen.update(kwargs)
+
+        monkeypatch.setattr(notify_mod, "publish_notify", fake_publish_notify)
+        monkeypatch.setattr(notify_mod.push_msg, "send", fake_push_send)
+        monkeypatch.setattr(notify_mod, "BrowserService", _NoConfigBrowserService)
+        monkeypatch.setattr(notify_mod, "DatabaseSessionManager", _FakeSessionManager)
+
+        sent = asyncio.run(
+            notify_mod._notify_run(
+                workflow=_make_workflow(
+                    notify_inbox_on_end=False, notify_push_on_end=True
+                ),
+                mid=1,
+                browser_id=1,
+                run_id="run-no-config",
+                phase="success",
+            )
+        )
+        assert sent is True
+        assert seen["conf"] is None
+        assert seen["mid"] == 1
+
     def test_start_phase_ignores_end_switches(self, monkeypatch):
         counter = {"inbox": 0, "push": 0}
         sent = self._run(

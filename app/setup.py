@@ -177,6 +177,19 @@ def register_background_tasks():
         coalesce=True,
     )
 
+    # 调试模式到期自动关闭 - 每日 04:00（见 docs/长跑运行内存加固计划书.md §6）
+    # 执行侧已有 effective_log_debug 双保险；这里负责把库里的 log_debug 真正归零，
+    # 并逐条通知作者（标题带日期 + workflow_id 防幂等吞掉）。
+    from app.services.execution.crud_service import workflow_crud_svr
+
+    scheduler_manager_ist.add_cron_job(
+        func=workflow_crud_svr.disable_expired_log_debug,
+        cron_expression="0 4 * * *",
+        id="workflow_log_debug_auto_off",
+        max_instances=1,
+        coalesce=True,
+    )
+
     # 赠送余额月初清零 - 每月 1 号 00:05（错开整点，避开月末计费心跳高峰）
     # 把上月所有账户「赠送桶」（签到/活动）余额清零，付费桶（时长卡/购买）保留；
     # 批次表 period 唯一保证幂等
