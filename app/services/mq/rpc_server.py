@@ -75,17 +75,20 @@ from app.models.database.workflow.models import (
     UserWorkflow,
 )
 from app.utils.depends.session_manager import DatabaseSessionManager
+from app.utils.faststream_log import faststream_logger_kwargs
 from app.services.approval_service import (
     can_transition,
     sync_visibility_on_transition,
 )
 
 # RPA RPC 服务端 broker（RabbitBroker，默认 exchange，routing_key 即队列名）
-# 与 action_log_consumer 同理：faststream.access.* 不继承业务日志级别，显式收敛。
-_BROKER_LOG_LEVEL = (
-    logging.INFO if settings.effective_log_level == "DEBUG" else logging.WARNING
+# 与 action_log_consumer 同理：逐消息 access 日志由 QuietFastStreamLogger 丢弃，
+# 其它 FastStream 日志按原级别转 loguru。
+broker = RabbitBroker(
+    settings.rabbitmq_url,
+    log_level=logging.INFO,
+    **faststream_logger_kwargs(),
 )
-broker = RabbitBroker(settings.rabbitmq_url, log_level=_BROKER_LOG_LEVEL)
 
 
 # ---------------------------------------------------------------------------

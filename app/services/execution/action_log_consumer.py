@@ -36,14 +36,16 @@ from bili_common.core.log_pub import (
 from app.config import settings
 from app.models.database.log.models import ActionLogRecord, ActionLogStatusEnum
 from app.services.execution.crud_service import action_log_crud_svr
+from app.utils.faststream_log import faststream_logger_kwargs
 
 # 日志消费 broker（独立于 RPC 服务端 broker，普通 RabbitBroker）
-# faststream.access.* 自带 StreamHandler 且 propagate=False，绕过了 logging_setup 的
-# 级别控制；不在 broker 上设级别，每条消息都会打一行 Received/Processed（生产 24h 1 万行）。
-_BROKER_LOG_LEVEL = (
-    logging.INFO if settings.effective_log_level == "DEBUG" else logging.WARNING
+# 逐消息 Received/Processed 由 QuietFastStreamLogger 在入口丢弃，其它 FastStream
+# 日志（waiting / 异常）按原级别转 loguru；DEBUG 下保留 FastStream 全量 access 日志。
+broker = RabbitBroker(
+    settings.rabbitmq_url,
+    log_level=logging.INFO,
+    **faststream_logger_kwargs(),
 )
-broker = RabbitBroker(settings.rabbitmq_url, log_level=_BROKER_LOG_LEVEL)
 
 _LOG_QUEUE = RabbitQueue(
     ACTION_LOG_QUEUE_NAME,
