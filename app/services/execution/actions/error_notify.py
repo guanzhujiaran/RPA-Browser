@@ -35,6 +35,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 #: 通知正文硬上限（错误单条 200 字在 _remember_failure 处截断，这里管整体）
 _MAX_CONTENT_LENGTH = 1200
 
+#: 站内通知跳转地址（与 workflow/notify.py 一致；只有工作流列表页，无单次运行深链）
+_WORKFLOW_PAGE_URL = "/app/rpa-browser/workflows"
+
 #: 进程内去重表：(mid, dedupe_key) -> monotonic 截止时间
 _DEDUPE: dict[tuple[Any, str], float] = {}
 
@@ -63,6 +66,7 @@ async def notify_llm_event(
     dedupe_key: str,
     cooldown_seconds: int = 1800,
     run_id: str | None = None,
+    jump_url: str | None = _WORKFLOW_PAGE_URL,
 ) -> bool:
     """发一条 LLM 失败 / 降级通知（弱依赖，永不向上抛）。
 
@@ -71,6 +75,8 @@ async def notify_llm_event(
 
     ``run_id`` 只用于站内标题的 ``#前8位`` 后缀（be-message 按标题幂等）；
     站外标题保持笼统，不写具体错误。
+
+    ``jump_url`` 默认指向工作流列表页；调用方显式传 ``None`` 可去掉跳转。
 
     Returns:
         是否有通道完成投递；仅作观测用，调用方不得据此改变 ActionResult。
@@ -104,6 +110,7 @@ async def notify_llm_event(
                 inbox_title,
                 safe_content,
                 level=level,
+                jump_url=jump_url,
             ):
                 delivered = True
         except Exception as exc:  # noqa: BLE001 - 通知失败绝不影响业务

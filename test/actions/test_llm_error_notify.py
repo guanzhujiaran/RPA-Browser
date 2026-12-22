@@ -128,11 +128,30 @@ class TestLLMErrorNotify:
         push = _mock_channels["push"][0]
         assert inbox["level"] == NotifyLevelEnum.URGENT
         assert inbox["title"].endswith(f"(#{RUN_ID[:8]})")
+        assert inbox["jump_url"] == "/app/rpa-browser/workflows"
         assert push["subject"] == push_msg.PushSubject.FAILURE
         assert push["conf"] is None  # 无 per-user 配置 → 交给 be-message 合并全局
         assert push["mid"] == MID
         assert "全部模型失败" in push["content"]
         assert "模型链：primary-model@api.openai.com#1" in push["content"]
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_jump_url_none_disables_link(self, _mock_channels):
+        """显式传 jump_url=None 时站内通知不带跳转（调用方可覆盖默认值）。"""
+        sent = await error_notify.notify_llm_event(
+            mid=MID,
+            channel="inbox",
+            level=NotifyLevelEnum.IMPORTANT,
+            subject="LLM 动作失败",
+            title="LLM 动作失败: 测试",
+            content="测试内容",
+            dedupe_key="jump-url-none-test",
+            jump_url=None,
+        )
+
+        assert sent is True
+        assert len(_mock_channels["inbox"]) == 1
+        assert _mock_channels["inbox"][0].get("jump_url") is None
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_degraded_switch(self, _mock_channels, monkeypatch):
