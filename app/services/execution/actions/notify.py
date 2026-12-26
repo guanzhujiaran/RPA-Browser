@@ -20,6 +20,7 @@ import time
 from datetime import datetime
 
 from bili_common.models.notify import NotifyLevelEnum
+from bili_common.models.push import PushChannelConfig
 from loguru import logger
 
 from app.config import settings
@@ -105,6 +106,114 @@ def reset_dedupe() -> None:
     _DEDUPE.clear()
 
 
+async def deliver_notification(
+    *,
+    mid: int | str,
+    title: str,
+    content: str = "",
+    level: NotifyLevelEnum = NotifyLevelEnum.NORMAL,
+    channel: str = "both",
+    jump_url: str | None = None,
+    dedupe_key: str | None = None,
+    once_per_day: bool = True,
+    push_config: PushChannelConfig | None = None,
+) -> NotifyResult:
+    """唯一的通知投递出口：站内系统通知 + 外部推送（弱依赖、按 key 去重）
+
+    供 ``notify`` 动作与 ``print(notify=True)`` 共用，保证所有提醒走同一套
+    渠道优先级与去重语义；业务层只决定「何时发、发什么」，不碰投递细节。
+    """
+    mid = str(mid)
+    title = (title or "").strip()
+    if not title:
+        title = "工作流提醒"
+
+    key = (dedupe_key or title).strip()
+    bucket = _dedupe_bucket(once_per_day)
+    if (mid, key) in _DEDUPE and _DEDUPE[(mid, key)] == bucket:
+        logger.info(
+            f"[Notify] 命中去重，跳过发送: mid={mid}, key={key}, "
+            f"window={'按天' if once_per_day else '进程内'}"
+        )
+        return NotifyResult(deduped=True)
+
+    inbox_sent = False
+    push_sent = False
+
+    # ── 通道一：外部推送 ──
+    # 配置优先级：动作自带 push_config（显式指定） > per-user NotificationConfig
+    #              > 全局 MESSAGE_CONFIG（兜底） > 跳过。
+    # 动作显式给了 push_config 但渠道为空（工作流变量未赋值）时**不回落**：
+    # 那代表调用方明确要求「不推送」，避免半配置把消息发到错误渠道。
+    if channel in ("both", "push"):
+        try:
+            config = push_config
+            if config is not None:
+                if has_push_channel(config):
+                    logger.info(f"[Notify] 使用动作自带推送配置: mid={mid}")
+                else:
+                    logger.info(
+                        f"[Notify] 动作自带推送配置为空（工作流未赋值），"
+                        f"跳过外部推送: mid={mid}"
+                    )
+                    config = None
+            else:
+                async with DatabaseSessionManager.async_session() as session:
+                    config = await BrowserService(
+                        int(mid)
+                    ).get_notification_config(session)
+                if config is None:
+                    # 生产库 notificationconfig 可能整表为空（用户从未配置），
+                    # 此时用部署级的全局推送渠道兜底，保证告警能发出去。
+                    global_config = settings.message_config
+                    if has_push_channel(global_config):
+                        config = global_config
+                        logger.info(
+                            f"[Notify] 无 per-user 通知配置，"
+                            f"回落全局 MESSAGE_CONFIG: mid={mid}"
+                        )
+            if config:
+                await push_msg.send(
+                    title=title,
+                    content=content or "",
+                    conf=config,
+                    subject=_LEVEL_SUBJECT.get(level, push_msg.PushSubject.INFO),
+                    mid=int(mid),
+                )
+                push_sent = True
+            else:
+                logger.info(f"[Notify] 未配置外部推送渠道，跳过: mid={mid}")
+        except Exception as exc:  # noqa: BLE001 - 通知失败绝不影响业务
+            logger.warning(f"[Notify] 外部推送异常: mid={mid}, error={exc}")
+
+    # ── 通道二：站内系统通知（无需配置；弱依赖静默降级）──
+    if channel in ("both", "inbox"):
+        try:
+            inbox_sent = bool(
+                await publish_notify(
+                    mid,
+                    title,
+                    content or "",
+                    level=level,
+                    jump_url=jump_url,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[Notify] 站内通知异常: mid={mid}, error={exc}")
+
+    # 至少一个通道成功才记去重；全失败时保留后续重试的机会
+    if inbox_sent or push_sent:
+        _DEDUPE[(mid, key)] = bucket
+
+    logger.info(
+        f"[Notify] 通知已处理: mid={mid}, level={level.value}, "
+        f"inbox={inbox_sent}, push={push_sent}, key={key}"
+    )
+    return NotifyResult(
+        deduped=False, inbox_sent=inbox_sent, push_sent=push_sent
+    )
+
+
 class NotifyAction(BaseAction[NotifyParams]):
     """发送通知（站内系统通知 + 外部推送）"""
 
@@ -125,9 +234,7 @@ class NotifyAction(BaseAction[NotifyParams]):
                 action_name=self.metadata.name,
             )
 
-        mid = str(self.mid)
-        title = (p.title or "").strip()
-        if not title:
+        if not (p.title or "").strip():
             return ActionResult(
                 success=False,
                 error="通知标题不能为空",
@@ -136,106 +243,20 @@ class NotifyAction(BaseAction[NotifyParams]):
                 action_name=self.metadata.name,
             )
 
-        key = (p.dedupe_key or title).strip()
-        bucket = _dedupe_bucket(p.once_per_day)
-        if (mid, key) in _DEDUPE and _DEDUPE[(mid, key)] == bucket:
-            logger.info(
-                f"[NotifyAction] 命中去重，跳过发送: mid={mid}, key={key}, "
-                f"window={'按天' if p.once_per_day else '进程内'}"
-            )
-            return ActionResult(
-                success=True,
-                data=NotifyResult(deduped=True),
-                execution_time=time.time() - start_time,
-                action_id=self.metadata.id,
-                action_name=self.metadata.name,
-            )
-
-        inbox_sent = False
-        push_sent = False
-
-        # ── 通道一：外部推送 ──
-        # 配置优先级：动作自带 push_config（显式指定） > per-user NotificationConfig
-        #              > 全局 MESSAGE_CONFIG（兜底） > 跳过。
-        # 动作显式给了 push_config 但渠道为空（工作流变量未赋值）时**不回落**：
-        # 那代表调用方明确要求「不推送」，避免半配置把消息发到错误渠道。
-        if p.channel in ("both", "push"):
-            try:
-                config = p.push_config
-                if config is not None:
-                    if has_push_channel(config):
-                        logger.info(
-                            f"[NotifyAction] 使用动作自带推送配置: mid={mid}"
-                        )
-                    else:
-                        # 动作 JSON 里 push_config 用的是工作流变量；未赋值时
-                        # 视为未配置，不回落用户 / 全局配置，也不发送空渠道消息。
-                        logger.info(
-                            f"[NotifyAction] 动作自带推送配置为空"
-                            f"（工作流未赋值），跳过外部推送: mid={mid}"
-                        )
-                        config = None
-                else:
-                    async with DatabaseSessionManager.async_session() as session:
-                        config = await BrowserService(
-                            int(mid)
-                        ).get_notification_config(session)
-                    if config is None:
-                        # 生产库 notificationconfig 可能整表为空（用户从未配置），
-                        # 此时用部署级的全局推送渠道兜底，保证告警能发出去。
-                        global_config = settings.message_config
-                        if has_push_channel(global_config):
-                            config = global_config
-                            logger.info(
-                                f"[NotifyAction] 无 per-user 通知配置，"
-                                f"回落全局 MESSAGE_CONFIG: mid={mid}"
-                            )
-                if config:
-                    await push_msg.send(
-                        title=title,
-                        content=p.content or "",
-                        conf=config,
-                        subject=_LEVEL_SUBJECT.get(
-                            p.level, push_msg.PushSubject.INFO
-                        ),
-                        mid=int(mid),
-                    )
-                    push_sent = True
-                else:
-                    logger.info(
-                        f"[NotifyAction] 未配置外部推送渠道，跳过: mid={mid}"
-                    )
-            except Exception as exc:  # noqa: BLE001 - 通知失败绝不影响业务
-                logger.warning(f"[NotifyAction] 外部推送异常: mid={mid}, error={exc}")
-
-        # ── 通道二：站内系统通知（无需配置；弱依赖静默降级）──
-        if p.channel in ("both", "inbox"):
-            try:
-                inbox_sent = bool(
-                    await publish_notify(
-                        mid,
-                        title,
-                        p.content or "",
-                        level=p.level,
-                        jump_url=p.jump_url,
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[NotifyAction] 站内通知异常: mid={mid}, error={exc}")
-
-        # 至少一个通道成功才记去重；全失败时保留后续重试的机会
-        if inbox_sent or push_sent:
-            _DEDUPE[(mid, key)] = bucket
-
-        logger.info(
-            f"[NotifyAction] 通知已处理: mid={mid}, level={p.level.value}, "
-            f"inbox={inbox_sent}, push={push_sent}, key={key}"
+        data = await deliver_notification(
+            mid=self.mid,
+            title=p.title,
+            content=p.content,
+            level=p.level,
+            channel=p.channel,
+            jump_url=p.jump_url,
+            dedupe_key=p.dedupe_key,
+            once_per_day=p.once_per_day,
+            push_config=p.push_config,
         )
         return ActionResult(
             success=True,
-            data=NotifyResult(
-                deduped=False, inbox_sent=inbox_sent, push_sent=push_sent
-            ),
+            data=data,
             execution_time=time.time() - start_time,
             action_id=self.metadata.id,
             action_name=self.metadata.name,

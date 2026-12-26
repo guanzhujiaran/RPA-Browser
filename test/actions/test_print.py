@@ -140,3 +140,71 @@ class TestPrintAction:
         # json_schema 含 message 字段
         schema = BuiltinActionType.PRINT.metadata.json_schema
         assert "message" in schema.get("properties", {})
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_print_notify_true_delivers_immediately(self, monkeypatch):
+        """notify=True 时即时走统一投递出口；默认 False 只打印不推送"""
+        from app.models.execution.action_result_models import NotifyResult
+        from app.services.execution.actions import debug as debug_mod
+        from app.services.execution.actions.debug import PrintAction
+
+        calls: list[dict] = []
+
+        async def fake_deliver(**kwargs):
+            calls.append(kwargs)
+            return NotifyResult(deduped=False, inbox_sent=True, push_sent=True)
+
+        monkeypatch.setattr(debug_mod, "deliver_notification", fake_deliver)
+
+        quiet = PrintAction.new_action(
+            mid=1, page=None, variables={},
+            params=PrintParams(message="普通日志"),
+        )
+        quiet_result = await quiet.execute()
+        assert quiet_result.success and not quiet_result.data.notified
+        assert not calls
+
+        action = PrintAction.new_action(
+            mid=1, page=None, variables={},
+            params=PrintParams(
+                message="未登录\n请扫码",
+                notify=True,
+                notify_title="B站未登录",
+                notify_level=3,
+                notify_dedupe_key="bili_not_logged_in",
+                notify_once_per_day=True,
+            ),
+        )
+        result = await action.execute()
+        assert result.success and result.data.notified
+        assert len(calls) == 1
+        assert calls[0]["mid"] == 1
+        assert calls[0]["title"] == "B站未登录"
+        assert calls[0]["content"] == "未登录\n请扫码"
+        assert calls[0]["level"].value == 3
+        assert calls[0]["dedupe_key"] == "bili_not_logged_in"
+        assert calls[0]["once_per_day"] is True
+        assert "push_config" not in calls[0]
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_print_notify_default_title_and_dedupe(self, monkeypatch):
+        """notify_title 留空时取消息首行，去重命中不算本次已推送"""
+        from app.models.execution.action_result_models import NotifyResult
+        from app.services.execution.actions import debug as debug_mod
+        from app.services.execution.actions.debug import PrintAction
+
+        calls: list[dict] = []
+
+        async def fake_deliver(**kwargs):
+            calls.append(kwargs)
+            return NotifyResult(deduped=True)
+
+        monkeypatch.setattr(debug_mod, "deliver_notification", fake_deliver)
+        action = PrintAction.new_action(
+            mid=1, page=None, variables={},
+            params=PrintParams(message="第一行提醒\n第二行细节", notify=True),
+        )
+        result = await action.execute()
+        assert result.success and not result.data.notified
+        assert calls[0]["title"] == "第一行提醒"
+        assert calls[0]["content"] == "第一行提醒\n第二行细节"

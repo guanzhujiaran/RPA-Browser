@@ -250,6 +250,7 @@ class PrintResult(SQLModel):
     """打印操作结果"""
 
     message: str = Field(default="", description="打印的内容")
+    notified: bool = Field(default=False, description="是否同时投递了通知")
 
 
 class NotifyResult(SQLModel):

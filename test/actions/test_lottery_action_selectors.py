@@ -216,33 +216,37 @@ class TestSelectorsStatic:
         ]
         assert len(loops) == 1, "缺少 count=6 的验证码等待循环"
 
-        captcha_notifies = [
-            step
-            for _, step in _iter_steps(action_data["steps"])
-            if step.get("action_id") == "notify"
-            and "captcha" in str((step.get("params") or {}).get("dedupe_key") or "")
+        all_steps = [step for _, step in _iter_steps(action_data["steps"])]
+        assert not [s for s in all_steps if s.get("action_id") == "notify"], (
+            "不再分散使用 notify 节点，统一由 print(notify=true) 即时提醒"
+        )
+        notified_prints = [
+            s for s in all_steps
+            if s.get("action_id") == "print" and (s.get("params") or {}).get("notify")
         ]
-        assert len(captcha_notifies) == 1, "缺少验证码通知"
-        notify_params = captcha_notifies[0]["params"]
-        assert notify_params.get("channel") == "push", (
-            "验证码通知使用动作自带的 push 配置，不依赖用户配置/站内"
+        assert notified_prints, "提醒应由 print(notify) 即时推送"
+        assert all(
+            (s.get("params") or {}).get("notify") == "{{notify_enabled}}"
+            for s in notified_prints
+        ), "是否推送必须由工作流环境变量 notify_enabled 决定"
+        notify_var = next(
+            v for v in action_data.get("input_vars") or [] if v.get("name") == "notify_enabled"
         )
-        push_config = notify_params.get("push_config") or {}
-        assert push_config.get("pushme_key") == "{{captcha_pushme_key}}", (
-            "pushme key 必须由工作流变量赋值，不能写死在动作里"
+        assert notify_var.get("default") is True, "notify_enabled 默认开启"
+        assert all("push_config" not in (s.get("params") or {}) for s in notified_prints), (
+            "推送不应覆盖用户自己配置的推送渠道"
         )
-        assert push_config.get("pushme_url") == "{{captcha_pushme_url}}", (
-            "pushme 地址应由工作流变量赋值"
-        )
-        input_names = {v.get("name") for v in action_data.get("input_vars") or []}
-        assert {"captcha_pushme_key", "captcha_pushme_url"} <= input_names, (
-            "缺少验证码 push 配置的输入变量声明"
-        )
-        assert notify_params.get("once_per_day") is False, (
+        captcha_prints = [
+            s for s in notified_prints
+            if "验证码" in str((s.get("params") or {}).get("notify_title") or "")
+        ]
+        assert len(captcha_prints) == 1, "验证码场景需即时推送"
+        captcha_params = captcha_prints[0]["params"]
+        assert captcha_params.get("notify_once_per_day") is False, (
             "每次 captcha episode 都要发一次，不能按天去重"
         )
-        assert "{{run_id}}" in str(notify_params.get("dedupe_key")), (
-            "同一 run 内去重、跨 run 可再发：dedupe_key 需带 run_id"
+        assert "{{run_id}}" in str(captcha_params.get("notify_dedupe_key")), (
+            "同一 run 内去重、跨 run 可再发：notify_dedupe_key 需带 run_id"
         )
 
         others_loops = [
@@ -960,32 +964,36 @@ class TestSelectorsStatic:
         assert len(pipeline.steps) == len(action_data["steps"])
 
 
-    def test_llm_failure_sends_deduped_alerts(self, action_data):
-        """LLM 失败要按错误类型发通知（Key 失效 / 额度耗尽 / 限流），且按天去重
+    def test_llm_failure_notifies_immediately_via_print(self, action_data):
+        """LLM 失败要通过 print(notify=true) 即时提醒（Key 失效 / 额度耗尽 / 限流等）
 
         Key 失效、免费额度用尽这类问题不会让工作流失败（走兜底），
-        如果不主动通知用户，配置坏了也毫无感知。
+        如果不即时推送，配置坏了也毫无感知。
         """
         exec_branch = _others_exec_branch(action_data)
 
         notifies = [
-            s for s in _flatten_steps(exec_branch) if s.get("action_id") == "notify"
+            s for s in _flatten_steps(exec_branch)
+            if s.get("action_id") == "print" and (s.get("params") or {}).get("notify")
         ]
-        assert len(notifies) >= 3, "Key 失效 / 额度耗尽 / 限流 三种告警都要有"
-
-        keys = {(n.get("params") or {}).get("dedupe_key") for n in notifies}
+        assert len(notifies) >= 3, "Key 失效 / 额度耗尽 / 限流 三种告警都要即时推送"
+        titles = "\n".join(str((s.get("params") or {}).get("notify_title") or "") for s in notifies)
+        for keyword in ("Key 失效", "免费额度", "限流"):
+            assert keyword in titles, f"缺少 LLM 失败提醒: {keyword}"
+        keys = {(s.get("params") or {}).get("notify_dedupe_key") for s in notifies}
         assert {"llm_key_invalid", "llm_quota_exhausted", "llm_rate_limited"} <= keys
-        by_key = {
-            (n.get("params") or {}).get("dedupe_key"): n
-            for n in notifies
-            if str((n.get("params") or {}).get("dedupe_key") or "").startswith("llm_")
-        }
-        assert by_key, "缺少 LLM 失败通知"
-        for key, n in by_key.items():
-            params = n.get("params") or {}
-            assert params.get("once_per_day") is True, "循环里必须按天去重，否则会刷屏"
-            assert params.get("level") in (1, 2, 3)
-            assert n.get("on_error") == "continue", "通知失败不能中断本轮"
+        llm_notifies = [
+            s for s in notifies
+            if str((s.get("params") or {}).get("notify_dedupe_key") or "").startswith("llm_")
+        ]
+        for s in llm_notifies:
+            params = s.get("params") or {}
+            assert params.get("notify_once_per_day") is True, "循环里必须按天去重，否则会刷屏"
+            assert params.get("notify_level") in (1, 2, 3)
+            assert s.get("on_error") == "continue", "通知失败不能中断本轮"
+        assert not [
+            s for s in _flatten_steps(exec_branch) if s.get("action_id") == "notify"
+        ], "LLM 失败分支不单独使用 notify 节点"
 
 
     def test_fallbacks_items_schema_matches_backend_model(self, action_data):

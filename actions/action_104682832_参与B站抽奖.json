@@ -95,6 +95,38 @@
       "on_error": "continue"
     },
     {
+      "params": {
+        "name": "未登录推送提醒",
+        "condition": {
+          "logic": "AND",
+          "condition": {
+            "field": "is_login",
+            "condition_value": false,
+            "condition_value_type": "BOOLEAN"
+          }
+        },
+        "TrueBranch": [
+          {
+            "params": {
+              "message": "B站未登录：等待扫码登录超时，请手动扫码：工作流「参与B站抽奖」在等待扫码登录阶段未检测到 B 站登录态（35 次轮询均未命中头像元素）。请检查浏览器是否已扫码登录 B 站，登录后再重新运行工作流；未登录状态下后续抽奖参与步骤会失败。",
+              "notify": "{{notify_enabled}}",
+              "notify_title": "B站未登录：等待扫码登录超时，请手动扫码",
+              "notify_level": 3,
+              "notify_dedupe_key": "bili_not_logged_in",
+              "notify_once_per_day": true
+            },
+            "action_id": "print",
+            "action_type": "print",
+            "on_error": "continue"
+          }
+        ],
+        "FalseBranch": []
+      },
+      "action_id": "if_else",
+      "action_type": "if_else",
+      "on_error": "continue"
+    },
+    {
       "retry": 1,
       "params": {
         "url": "https://space.bilibili.com/",
@@ -2456,15 +2488,15 @@
                                     "TrueBranch": [
                                       {
                                         "params": {
-                                          "level": 3,
-                                          "title": "LLM Key 失效，请更换",
-                                          "content": "工作流「参与B站抽奖」调用 LLM 返回 401，Key 已失效或被禁用。\n模型：{{llm_model}}\n服务地址：{{llm_server_url}}\n错误：{{last_error}}\n影响：评论已自动回退为抄评论 / 兜底短评，抽奖参与未中断。",
-                                          "channel": "both",
-                                          "dedupe_key": "llm_key_invalid",
-                                          "once_per_day": true
+                                          "message": "LLM Key 失效，请更换：工作流「参与B站抽奖」调用 LLM 返回 401，Key 已失效或被禁用。\n模型：{{llm_model}}\n服务地址：{{llm_server_url}}\n错误：{{last_error}}\n影响：评论已自动回退为抄评论 / 兜底短评，抽奖参与未中断。",
+                                          "notify": "{{notify_enabled}}",
+                                          "notify_title": "LLM Key 失效，请更换",
+                                          "notify_level": 3,
+                                          "notify_dedupe_key": "llm_key_invalid",
+                                          "notify_once_per_day": true
                                         },
-                                        "action_id": "notify",
-                                        "action_type": "notify",
+                                        "action_id": "print",
+                                        "action_type": "print",
                                         "on_error": "continue"
                                       }
                                     ],
@@ -2475,15 +2507,15 @@
                                           "TrueBranch": [
                                             {
                                               "params": {
-                                                "level": 2,
-                                                "title": "LLM 免费额度已用尽",
-                                                "content": "工作流「参与B站抽奖」调用 LLM 触发 openrouter 免费额度上限（free-models-per-day）。\n模型：{{llm_model}}\n错误：{{last_error}}\n建议：更换有额度的模型，或为账号充值（+10 credits → 1000 次/天）。\n影响：评论已自动回退为抄评论 / 兜底短评，抽奖参与未中断。",
-                                                "channel": "both",
-                                                "dedupe_key": "llm_quota_exhausted",
-                                                "once_per_day": true
+                                                "message": "LLM 免费额度已用尽：工作流「参与B站抽奖」调用 LLM 触发 openrouter 免费额度上限（free-models-per-day）。\n模型：{{llm_model}}\n错误：{{last_error}}\n建议：更换有额度的模型，或为账号充值（+10 credits → 1000 次/天）。\n影响：评论已自动回退为抄评论 / 兜底短评，抽奖参与未中断。",
+                                                "notify": "{{notify_enabled}}",
+                                                "notify_title": "LLM 免费额度已用尽",
+                                                "notify_level": 2,
+                                                "notify_dedupe_key": "llm_quota_exhausted",
+                                                "notify_once_per_day": true
                                               },
-                                              "action_id": "notify",
-                                              "action_type": "notify",
+                                              "action_id": "print",
+                                              "action_type": "print",
                                               "on_error": "continue"
                                             }
                                           ],
@@ -2494,30 +2526,30 @@
                                                 "TrueBranch": [
                                                   {
                                                     "params": {
-                                                      "level": 1,
-                                                      "title": "LLM 被限流，已降级",
-                                                      "content": "工作流「参与B站抽奖」调用 LLM 被限流（429）。\n模型：{{llm_model}}\n错误：{{last_error}}\n影响：本条动态已回退抄评论 / 兜底短评。",
-                                                      "channel": "both",
-                                                      "dedupe_key": "llm_rate_limited",
-                                                      "once_per_day": true
+                                                      "message": "LLM 被限流，已降级：工作流「参与B站抽奖」调用 LLM 被限流（429）。\n模型：{{llm_model}}\n错误：{{last_error}}\n影响：本条动态已回退抄评论 / 兜底短评。",
+                                                      "notify": "{{notify_enabled}}",
+                                                      "notify_title": "LLM 被限流，已降级",
+                                                      "notify_level": 1,
+                                                      "notify_dedupe_key": "llm_rate_limited",
+                                                      "notify_once_per_day": true
                                                     },
-                                                    "action_id": "notify",
-                                                    "action_type": "notify",
+                                                    "action_id": "print",
+                                                    "action_type": "print",
                                                     "on_error": "continue"
                                                   }
                                                 ],
                                                 "FalseBranch": [
                                                   {
                                                     "params": {
-                                                      "level": 2,
-                                                      "title": "LLM 调用失败（非限流）",
-                                                      "content": "工作流「参与B站抽奖」调用 LLM 失败，且不属于 Key 失效 / 额度耗尽 / 限流。\n模型：{{llm_model}}\n错误：{{last_error}}\n影响：本条动态已回退抄评论 / 兜底短评。",
-                                                      "channel": "both",
-                                                      "dedupe_key": "llm_call_failed",
-                                                      "once_per_day": true
+                                                      "message": "LLM 调用失败（非限流）：工作流「参与B站抽奖」调用 LLM 失败，且不属于 Key 失效 / 额度耗尽 / 限流。\n模型：{{llm_model}}\n错误：{{last_error}}\n影响：本条动态已回退抄评论 / 兜底短评。",
+                                                      "notify": "{{notify_enabled}}",
+                                                      "notify_title": "LLM 调用失败（非限流）",
+                                                      "notify_level": 2,
+                                                      "notify_dedupe_key": "llm_call_failed",
+                                                      "notify_once_per_day": true
                                                     },
-                                                    "action_id": "notify",
-                                                    "action_type": "notify",
+                                                    "action_id": "print",
+                                                    "action_type": "print",
                                                     "on_error": "continue"
                                                   }
                                                 ]
@@ -3378,19 +3410,15 @@
                                   },
                                   {
                                     "params": {
-                                      "level": 3,
-                                      "title": "B站评论接口连续未发出请求：已熔断本轮评论尝试",
-                                      "content": "工作流「参与B站抽奖」连续 3 次点击发布评论后未发出 /x/v2/reply/add 请求（request_not_sent）。动态：{{oth_item.dynamicUrl}}；dynId：{{oth_item.dynId}}；评论：{{comment_text}}；处理：已熔断本轮剩余评论尝试并记录 failed，请检查账号风控 / 页面版本 / 请求是否被前端拦截后人工确认。",
-                                      "channel": "both",
-                                      "push_config": {
-                                        "pushme_key": "{{captcha_pushme_key}}",
-                                        "pushme_url": "{{captcha_pushme_url}}"
-                                      },
-                                      "dedupe_key": "bili_reply_circuit_{{run_id}}",
-                                      "once_per_day": false
+                                      "message": "B站评论接口连续未发出请求：已熔断本轮评论尝试：工作流「参与B站抽奖」连续 3 次点击发布评论后未发出 /x/v2/reply/add 请求（request_not_sent）。动态：{{oth_item.dynamicUrl}}；dynId：{{oth_item.dynId}}；评论：{{comment_text}}；处理：已熔断本轮剩余评论尝试并记录 failed，请检查账号风控 / 页面版本 / 请求是否被前端拦截后人工确认。",
+                                      "notify": "{{notify_enabled}}",
+                                      "notify_title": "B站评论接口连续未发出请求：已熔断本轮评论尝试",
+                                      "notify_level": 3,
+                                      "notify_dedupe_key": "bili_reply_circuit_{{run_id}}",
+                                      "notify_once_per_day": false
                                     },
-                                    "action_id": "notify",
-                                    "action_type": "notify",
+                                    "action_id": "print",
+                                    "action_type": "print",
                                     "on_error": "continue"
                                   }
                                 ],
@@ -4119,19 +4147,15 @@
                                               },
                                               {
                                                 "params": {
-                                                  "level": 3,
-                                                  "title": "B站评论验证码：已发送通知并暂停30分钟等待人工处理",
-                                                  "content": "工作流「参与B站抽奖」在第三方评论发布时检测到B站评论验证码（BiliWordVerify）。动态：{{oth_item.dynamicUrl}}；dynId：{{oth_item.dynId}}；评论：{{comment_text}}；处理：已发送通知并暂停30分钟等待人工处理，验证码消失后继续处理剩余动态，仍存在则停止本轮循环。",
-                                                  "channel": "push",
-                                                  "push_config": {
-                                                    "pushme_key": "{{captcha_pushme_key}}",
-                                                    "pushme_url": "{{captcha_pushme_url}}"
-                                                  },
-                                                  "dedupe_key": "bili_captcha_required_{{run_id}}",
-                                                  "once_per_day": false
+                                                  "message": "B站评论验证码：已发送通知并暂停30分钟等待人工处理：工作流「参与B站抽奖」在第三方评论发布时检测到B站评论验证码（BiliWordVerify）。动态：{{oth_item.dynamicUrl}}；dynId：{{oth_item.dynId}}；评论：{{comment_text}}；处理：已发送通知并暂停30分钟等待人工处理，验证码消失后继续处理剩余动态，仍存在则停止本轮循环。",
+                                                  "notify": "{{notify_enabled}}",
+                                                  "notify_title": "B站评论验证码：已发送通知并暂停30分钟等待人工处理",
+                                                  "notify_level": 3,
+                                                  "notify_dedupe_key": "bili_captcha_required_{{run_id}}",
+                                                  "notify_once_per_day": false
                                                 },
-                                                "action_id": "notify",
-                                                "action_type": "notify",
+                                                "action_id": "print",
+                                                "action_type": "print",
                                                 "on_error": "continue"
                                               },
                                               {
@@ -4703,18 +4727,11 @@
       "description": "抽奖循环每轮结束后的冷却秒数（成功与失败都等待，用于控制节奏、降低风控）；在工作流变量里改这一项即可调节奏，0=不等待。动作的循环参数通过 {{loop_iteration_wait_seconds}} 引用它"
     },
     {
-      "name": "captcha_pushme_key",
-      "type": "string",
-      "default": "",
+      "name": "notify_enabled",
+      "type": "boolean",
+      "default": true,
       "required": false,
-      "description": "B站评论验证码通知的 pushme key：敏感信息，由工作流变量赋值，不要写死在动作里；留空则跳过外部推送"
-    },
-    {
-      "name": "captcha_pushme_url",
-      "type": "string",
-      "default": "",
-      "required": false,
-      "description": "B站评论验证码通知的 pushme 服务地址，由工作流变量赋值；留空使用 message-service 默认地址"
+      "description": "是否推送工作流中的即时提醒（走用户在系统里配置的推送渠道 + 站内通知）；默认开启，关闭后相关步骤只打印日志不推送"
     }
   ],
   "output_vars": [],

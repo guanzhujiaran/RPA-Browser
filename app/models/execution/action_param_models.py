@@ -1472,6 +1472,31 @@ class PrintParams(BaseActionParams):
         le=20000,
         description="单个变量序列化后的最大字符数，超出截断",
     )
+    notify: bool = Field(
+        default=False,
+        description=(
+            "是否把本条打印内容同时投递为通知（站内系统通知 + 用户配置的外部推送）；"
+            "默认 False=仅打印。开启后即时发送，走与 notify 动作相同的用户配置渠道与去重语义"
+        ),
+    )
+    notify_title: str | None = Field(
+        default=None,
+        max_length=200,
+        description="notify=True 时的通知标题；留空取打印内容首行前 80 字",
+    )
+    notify_level: NotifyLevelEnum = Field(
+        default=NotifyLevelEnum.NORMAL,
+        description="notify=True 时的通知级别：1 普通 / 2 重要 / 3 紧急",
+    )
+    notify_dedupe_key: str | None = Field(
+        default=None,
+        max_length=200,
+        description="notify=True 时的去重键；留空用通知标题按天去重",
+    )
+    notify_once_per_day: bool = Field(
+        default=True,
+        description="notify=True 时按服务时区自然日去重，避免循环里刷屏",
+    )
 
 
 class NotifyParams(BaseActionParams):

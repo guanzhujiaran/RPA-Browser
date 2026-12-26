@@ -14,6 +14,7 @@ from app.models.execution.action_params import (
 )
 from loguru import logger
 from app.services.execution.actions.base import ActionResult, BaseAction, register_action_class
+from app.services.execution.actions.notify import deliver_notification
 
 
 class PrintAction(BaseAction[PrintParams]):
@@ -75,9 +76,27 @@ class PrintAction(BaseAction[PrintParams]):
             )
             message = f"{message}\n{dump_text}" if message else dump_text
         logger.info(f"[PrintAction] {message}")
+
+        notified = False
+        if validated_params.notify:
+            # 即时提醒：只做「发」这一动作，渠道与去重完全复用统一投递出口
+            # （per-user NotificationConfig → 全局 MESSAGE_CONFIG + 站内通知）。
+            title = (validated_params.notify_title or "").strip()
+            if not title:
+                title = (message.strip().splitlines() or ["工作流提醒"])[0][:80] or "工作流提醒"
+            notify_result = await deliver_notification(
+                mid=self.mid,
+                title=title,
+                content=message[:4000],
+                level=validated_params.notify_level,
+                dedupe_key=validated_params.notify_dedupe_key,
+                once_per_day=validated_params.notify_once_per_day,
+            )
+            notified = not notify_result.deduped
+
         return ActionResult(
             success=True,
-            data=PrintResult(message=message),
+            data=PrintResult(message=message, notified=notified),
             logs=[dump_text] if dump_text else [],
             execution_time=time.time() - start_time,
             action_id=self.metadata.id,

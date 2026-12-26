@@ -34,8 +34,8 @@ _ACTION_JSON = (
     / "actions"
     / "action_104682832_参与B站抽奖.json"
 )
-#: 第三方评论抽奖循环在动作 steps 里的下标（steps[16]）
-_LOTTERY_LOOP_INDEX = 16
+#: 第三方评论抽奖循环的数据源（按数据源定位，避免顶层插入步骤导致下标漂移）
+_LOTTERY_LOOP_ITEMS_VAR = "others_data.items"
 
 
 def _collect_template_vars(node) -> set[str]:
@@ -123,9 +123,9 @@ def _build_scope(items_count: int = 4) -> Scope:
         "action_forward": "",
         # GATE 条件 comment_mode == 'llm'：动作 input_vars 的默认值（工作流 variables 里显式传 llm）
         "comment_mode": "llm",
-        # 验证码通知动作的推送渠道（动作里用工作流变量注入，未赋值 = 跳过外部推送）
-        "captcha_pushme_key": "",
-        "captcha_pushme_url": "",
+        "reply_not_sent_streak": 0,
+        "reply_circuit_open": False,
+        "notify_enabled": True,
     }
     return Scope(variables)
 
@@ -212,16 +212,28 @@ class _FakeExecutor:
         return str(item.get("dynId")) in self.llm_fail_dyns
 
 
+def _lottery_loop_dict(raw: dict) -> dict:
+    matches = [
+        s
+        for s in raw["steps"]
+        if s.get("action_type") == "loop"
+        and (s.get("params") or {}).get("loop_items_var") == _LOTTERY_LOOP_ITEMS_VAR
+    ]
+    assert len(matches) == 1, f"未唯一定位到第三方评论抽奖循环: {len(matches)}"
+    return matches[0]
+
+
 def _load_lottery_loop_step():
     raw = json.loads(_ACTION_JSON.read_text(encoding="utf-8"))
-    loop_step = raw["steps"][_LOTTERY_LOOP_INDEX]
-    return workflow_step_adapter.validate_python(_ensure_action_type(loop_step))
+    return workflow_step_adapter.validate_python(
+        _ensure_action_type(_lottery_loop_dict(raw))
+    )
 
 
 def _template_vars_are_covered(step) -> None:
     """守住「模板变量必须都有值」：缺一个变量 strict 解析就会失败"""
     raw = json.loads(_ACTION_JSON.read_text(encoding="utf-8"))
-    used = _collect_template_vars(raw["steps"][_LOTTERY_LOOP_INDEX])
+    used = _collect_template_vars(_lottery_loop_dict(raw))
     scope = _build_scope()
     missing = [
         name
