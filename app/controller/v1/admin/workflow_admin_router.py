@@ -51,6 +51,7 @@ from app.services.execution.workflow_scheduler import (
     remove_workflow_job,
     sync_workflow_job,
     validate_cron,
+    validate_random_config,
 )
 from app.utils.depends.admin_depends import require_root
 
@@ -61,8 +62,8 @@ def _validate_trigger(
     trigger_type: str, trigger_config: dict | None, browser_id: int | None
 ) -> str | None:
     """校验触发配置合法性；返回错误信息（None 表示通过）"""
-    if trigger_type not in ("manual", "cron"):
-        return f"不支持的触发类型: {trigger_type}（仅支持 manual/cron）"
+    if trigger_type not in ("manual", "cron", "random"):
+        return f"不支持的触发类型: {trigger_type}（仅支持 manual/cron/random）"
     if trigger_type == "cron":
         cron = (trigger_config or {}).get("cron")
         if not isinstance(cron, str) or not cron.strip():
@@ -71,6 +72,12 @@ def _validate_trigger(
             return f"cron 表达式非法（需 5 段，如 */5 * * * *）: {cron}"
         if browser_id is None:
             return "定时触发必须指定执行目标浏览器"
+    if trigger_type == "random":
+        error = validate_random_config(trigger_config)
+        if error:
+            return error
+        if browser_id is None:
+            return "随机触发必须指定执行目标浏览器"
     return None
 
 

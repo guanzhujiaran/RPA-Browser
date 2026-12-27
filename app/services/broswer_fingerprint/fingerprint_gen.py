@@ -7,12 +7,19 @@ from app.models.core.browser.fingerprint import (
     BrowserEnum,
     MAX_DEVICE_SCALE_FACTOR,
     MIN_DEVICE_SCALE_FACTOR,
+    WINDOW_FRAME_HEIGHT,
+    WINDOW_FRAME_WIDTH,
+    clamp_viewport_to_screen,
 )
 from app.models.runtime.api import BrowserFingerprintCreateParams
 from app.models.database.browser.info import UserBrowserServerSideDefaultSetting
 from app.services.broswer_fingerprint.exec_version import (
     resolve_exec_info,
     sync_ua_ch_data,
+)
+from app.services.broswer_fingerprint.screen_viewport import (
+    pick_desktop_viewport,
+    randomize_desktop_screen,
 )
 from app.utils.consts.browser_exe_info.browser_exec_info_utils import (
     browser_exec_info_helper,
@@ -110,17 +117,19 @@ def _apply_user_settings(
         or default_browser_setting.default_timezone
         or "Asia/Shanghai"
     )
+    # 视口只认用户**显式保存**的默认设置（UserBrowserDefaultSetting 行）。
+    # 用户没配过时返回 None，由调用方按屏幕分辨率从真实窗口分布里采样；
+    # 不能回退到 UserBrowserServerSideDefaultSetting(mid=-1) 的 1920×1080 占位值，
+    # 否则每个浏览器都变成「视口=屏幕上限」——等于永远最大化，一看就不真实。
     viewport_width = (
-        user_default_settings
-        and user_default_settings.default_viewport_width
-        or default_browser_setting.default_viewport_width
-        or rand_fingerprint.screen.availWidth
+        user_default_settings.default_viewport_width
+        if user_default_settings is not None
+        else None
     )
     viewport_height = (
-        user_default_settings
-        and user_default_settings.default_viewport_height
-        or default_browser_setting.default_viewport_height
-        or rand_fingerprint.screen.availHeight
+        user_default_settings.default_viewport_height
+        if user_default_settings is not None
+        else None
     )
     # 代理只认用户显式配置的默认设置，绝不把「项目默认代理」（settings.default_proxy_server）
     # 写进指纹：它随环境变量变化，落库后就固化了。未显式配置时存 None，
@@ -173,6 +182,18 @@ async def gen_from_browserforge_fingerprint(
         rand_fingerprint.navigator.userAgentData = sync_ua_ch_data(
             rand_fingerprint.navigator.userAgentData, exec_info
         )
+    # 屏幕分辨率按真实桌面分布重采样：browserforge 的屏幕表滞后于高分屏现状，
+    # 缺少中国占比近 20% 的 1280×1200 等逻辑分辨率；同时按任务栏重算可用区域。
+    if params.is_desktop:
+        screen_width, screen_height, avail_width, avail_height = (
+            randomize_desktop_screen(rand_fingerprint.screen)
+        )
+    else:
+        screen_width = rand_fingerprint.screen.width
+        screen_height = rand_fingerprint.screen.height
+        avail_width = rand_fingerprint.screen.availWidth
+        avail_height = rand_fingerprint.screen.availHeight
+
     # DPR 不沿用 browserforge 的离散值：真实浏览器可以缩放，DPR 会落在
     # [0.5, 1.75] 内的任意小数（系统缩放 × 页面缩放）。这里随机取两位小数，
     # 避免所有指纹都集中在 1 / 1.25 / 1.5 这几个固定值上。
@@ -192,6 +213,33 @@ async def gen_from_browserforge_fingerprint(
     user_settings = _apply_user_settings(
         user_default_settings, default_browser_setting, rand_fingerprint
     )
+
+    # 视口：用户显式配置过默认设置就按配置（下面再按 screen 收敛）；否则按真实窗口
+    # 分布采样（约四成最大化，其余是常见窗口尺寸或自由拖拽窗口），避免固定
+    # 1920×1080 被屏幕截断后所有指纹都变成「永远最大化」。
+    viewport_width = user_settings["viewport_width"]
+    viewport_height = user_settings["viewport_height"]
+    if viewport_width is None or viewport_height is None:
+        if params.is_desktop:
+            viewport_width, viewport_height = pick_desktop_viewport(
+                avail_width, avail_height
+            )
+        else:
+            viewport_width, viewport_height = avail_width, avail_height
+    # headful 窗口外框会额外占 8×131，视口必须收敛到 screen 内，否则
+    # outerWidth/Height 会大于 screen，露馅（与模型 viewport 同一口径）。
+    viewport_width, viewport_height = clamp_viewport_to_screen(
+        viewport_width, viewport_height, screen_width, screen_height
+    )
+
+    # 指纹 JSON 里的窗口字段同步为实际生效值（screen/avail 已在上文改写）
+    screen = rand_fingerprint.screen
+    screen.innerWidth = viewport_width
+    screen.innerHeight = viewport_height
+    screen.outerWidth = viewport_width + WINDOW_FRAME_WIDTH
+    screen.outerHeight = viewport_height + WINDOW_FRAME_HEIGHT
+    screen.clientWidth = viewport_width
+    screen.clientHeight = viewport_height
 
     browser_init_params = BaseFingerprintBrowserInitParams.model_construct(
         # 种子：显式传入就用（用户指定），否则随机。
@@ -213,17 +261,12 @@ async def gen_from_browserforge_fingerprint(
         lang=user_settings["lang"],
         accept_lang=",".join(rand_fingerprint.navigator.languages),
         timezone=user_settings["timezone"],
-        patchright_screen_width=rand_fingerprint.screen.width,
-        patchright_screen_height=rand_fingerprint.screen.height,
-        patchright_viewport_width=user_settings["viewport_width"],
-        patchright_viewport_height=user_settings["viewport_height"],
+        patchright_screen_width=screen_width,
+        patchright_screen_height=screen_height,
+        patchright_viewport_width=viewport_width,
+        patchright_viewport_height=viewport_height,
         proxy_server=user_settings["proxy_server"],
         patchright_fingerprint_dict=asdict(rand_fingerprint),
         patchright_browser_ua=ua_string,
     )
-    # 用户视口是「上限」而不是精确值：headful 窗口外框会额外占 8×131，
-    # 视口必须收敛到 screen 内，否则 outerWidth/Height 会大于 screen，露馅。
-    # 这里复用模型上的 viewport 计算（与启动时同一口径），保证落库值就是实际生效值。
-    browser_init_params.patchright_viewport_width = browser_init_params.viewport["width"]
-    browser_init_params.patchright_viewport_height = browser_init_params.viewport["height"]
     return browser_init_params

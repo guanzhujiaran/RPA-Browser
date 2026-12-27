@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 import asyncio
+from datetime import datetime
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 from loguru import logger
 from collections.abc import Callable
 from functools import wraps
@@ -126,6 +128,40 @@ class SchedulerManager:
             **kwargs,
         )
         logger.info(f"✅ Added cron job: {job_id} (cron: {cron_expression})")
+
+    def add_date_job(
+        self,
+        func: Callable,
+        run_date: datetime,
+        id: str | None = None,
+        name: str | None = None,
+        replace_existing: bool = True,
+        misfire_grace_time: int | None = 1,
+        **kwargs,
+    ):
+        """添加一次性定时任务（指定时间点触发一次）
+
+        Args:
+            func: 要执行的函数
+            run_date: 触发时间（本地 naive datetime）
+            id: 任务ID
+            name: 任务名称
+            replace_existing: 是否替换已存在的任务
+            misfire_grace_time: 错过执行时间的宽限时间（秒）
+            **kwargs: 传递给函数的其他参数
+        """
+        job_id = id or func.__name__
+
+        self.scheduler.add_job(
+            func,
+            trigger=DateTrigger(run_date=run_date),
+            id=job_id,
+            name=name or job_id,
+            replace_existing=replace_existing,
+            misfire_grace_time=misfire_grace_time,
+            **kwargs,
+        )
+        logger.info(f"✅ Added date job: {job_id} (run_date: {run_date})")
 
     def remove_job(self, job_id: str):
         """移除任务

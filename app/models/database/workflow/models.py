@@ -300,12 +300,18 @@ class UserWorkflow(CommunityResourceBase, table=True):
         description="执行目标浏览器ID（定时触发必填）",
     )
     trigger_type: str = Field(
-        default="manual", max_length=50, description="触发类型: manual/cron"
+        default="manual",
+        max_length=50,
+        description="触发类型: manual/cron/random（定时与每日随机二选一）",
     )
     trigger_config: Dict = Field(
         default_factory=dict,
         sa_column=Column(JSON),
-        description='触发配置，cron 触发时为 {"cron": "*/5 * * * *"}',
+        description=(
+            '触发配置：cron 时为 {"cron": "*/5 * * * *"}；random 时为 '
+            '{"random_scope": "full_day|morning|afternoon|evening|custom"}，'
+            "custom 另带 start_hour/end_hour（0~24）"
+        ),
     )
     last_run_at: NaiveDatetime | None = Field(default=None, description="上次运行结束时间")
     last_run_status: str | None = Field(

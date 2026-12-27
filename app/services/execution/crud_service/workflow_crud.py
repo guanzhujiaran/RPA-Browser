@@ -742,7 +742,7 @@ class WorkflowCrudService:
 
     @staticmethod
     async def list_scheduling() -> List[UserWorkflow]:
-        """列出所有需要注册定时任务的工作流（启用 + cron 触发 + 已指定浏览器）
+        """列出所有需要注册调度任务的工作流（启用 + cron/random 触发 + 已指定浏览器）
 
         被管理端下架封禁的工作流不参与调度（见 docs/rpa-内容下架封禁计划书.md）。
 
@@ -754,7 +754,7 @@ class WorkflowCrudService:
                 select(UserWorkflow).where(
                     (UserWorkflow.is_enabled == true())
                     & (UserWorkflow.is_banned == false())
-                    & (UserWorkflow.trigger_type == "cron")
+                    & (UserWorkflow.trigger_type.in_(["cron", "random"]))
                     & or_(
                         UserWorkflow.browser_id.is_not(None),
                         UserWorkflow.browser_ids.is_not(None),

@@ -1,18 +1,24 @@
 """
 工作流定时调度（调度外壳的调度侧）
 
-把「启用 + cron 触发 + 已指定浏览器」的工作流注册进全局 apscheduler，
+把「启用 + 定时 / 随机触发 + 已指定浏览器」的工作流注册进全局 apscheduler，
 并在启动时按库重建全部任务。
+
+两种调度方式二选一（由 ``trigger_type`` 决定）：
+    - ``cron``：按 5 段 cron 表达式（分 时 日 月 周）周期触发；
+    - ``random``：每日在配置的时间段内随机挑选一个时刻触发一次（避开固定整点特征），
+      每次触发后重新随机下一次时刻。
 
 约定：
     - 任务ID 固定为 ``workflow:{workflow_id}``，便于幂等地增量同步
-    - cron 表达式为 5 段（分 时 日 月 周），与 `SchedulerManager.add_cron_job` 一致
     - 调度回调内的异常全部收敛，绝不打断调度器线程
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import random
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Dict
 
 from apscheduler.triggers.cron import CronTrigger
@@ -25,6 +31,102 @@ from app.services.execution.workflow_runner import launch_workflow_run
 from app.models.database.workflow.models import WorkflowRunTriggerEnum
 
 JOB_ID_PREFIX = "workflow:"
+
+#: 随机触发的预设时间段（左闭右开，小时 0~24）
+RANDOM_SCOPE_HOURS: dict[str, tuple[int, int]] = {
+    "full_day": (0, 24),
+    "morning": (6, 12),
+    "afternoon": (12, 18),
+    "evening": (18, 24),
+}
+RANDOM_SCOPE_CUSTOM = "custom"
+
+
+@dataclass(frozen=True, slots=True)
+class RandomWindow:
+    """每日随机运行时间段（左闭右开，小时制 0~24）"""
+
+    start_hour: int
+    end_hour: int
+
+    def contains(self, moment: datetime) -> bool:
+        """判断某个时刻是否落在该时间段内"""
+        return self.start_hour <= moment.hour < self.end_hour
+
+
+def _is_hour_value(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 24
+
+
+def resolve_random_window(trigger_config: Any) -> RandomWindow | None:
+    """从触发配置解析随机时间段；配置缺失或非法返回 None（唯一解析入口）"""
+    config: Dict[str, Any] = trigger_config or {}
+    scope = config.get("random_scope")
+    if not isinstance(scope, str):
+        return None
+    if scope in RANDOM_SCOPE_HOURS:
+        start_hour, end_hour = RANDOM_SCOPE_HOURS[scope]
+        return RandomWindow(start_hour=start_hour, end_hour=end_hour)
+    if scope != RANDOM_SCOPE_CUSTOM:
+        return None
+    start_hour = config.get("start_hour")
+    end_hour = config.get("end_hour")
+    if not _is_hour_value(start_hour) or not _is_hour_value(end_hour):
+        return None
+    if start_hour >= end_hour:
+        return None
+    return RandomWindow(start_hour=start_hour, end_hour=end_hour)
+
+
+def validate_random_config(trigger_config: Any) -> str | None:
+    """校验随机触发配置；返回错误信息（None 表示通过）"""
+    config: Dict[str, Any] = trigger_config or {}
+    scope = config.get("random_scope")
+    if not isinstance(scope, str) or not scope:
+        return "随机触发需要提供 trigger_config.random_scope"
+    if scope in RANDOM_SCOPE_HOURS:
+        return None
+    if scope != RANDOM_SCOPE_CUSTOM:
+        allowed = "/".join([*RANDOM_SCOPE_HOURS, RANDOM_SCOPE_CUSTOM])
+        return f"不支持的随机时间段: {scope}（仅支持 {allowed}）"
+    start_hour = config.get("start_hour")
+    end_hour = config.get("end_hour")
+    if not _is_hour_value(start_hour) or not _is_hour_value(end_hour):
+        return "自定义随机时间段需要提供 0~24 的整数 start_hour / end_hour"
+    if start_hour >= end_hour:
+        return "自定义随机时间段的起始小时必须小于结束小时"
+    return None
+
+
+def pick_random_run_time(
+    window: RandomWindow, now: datetime | None = None
+) -> datetime:
+    """在随机时间段内挑选下一个触发时刻（严格晚于 now，分钟粒度）
+
+    候选为「今天剩余可用分钟」+「明天的完整时间段分钟」，按分钟数加权均匀抽取，
+    因此不会因为今天已过一段时间而偏向后半天。
+    """
+    now = now or datetime.now()
+    minutes_total = (window.end_hour - window.start_hour) * 60
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_first = day_start + timedelta(hours=window.start_hour)
+    today_last = today_first + timedelta(minutes=minutes_total - 1)
+
+    # 今日至少留出 1 分钟余量，避免刚注册就立刻触发
+    earliest_today = max(today_first, now + timedelta(minutes=1)).replace(
+        second=0, microsecond=0
+    )
+    today_count = (
+        int((today_last - earliest_today).total_seconds() // 60) + 1
+        if earliest_today <= today_last
+        else 0
+    )
+    pick = random.randrange(today_count + minutes_total)
+    if pick < today_count:
+        return earliest_today + timedelta(minutes=pick)
+    tomorrow_first = day_start + timedelta(days=1, hours=window.start_hour)
+    return tomorrow_first + timedelta(minutes=pick - today_count)
+
 
 
 def job_id_of(workflow_id: int) -> str:
@@ -98,7 +200,7 @@ def has_target_browser(workflow: UserWorkflow) -> bool:
 
 
 def is_schedulable(workflow: UserWorkflow) -> bool:
-    """是否应注册定时任务：启用 + cron 触发 + cron 可解析 + 已指定浏览器
+    """是否应注册调度任务：启用 + 定时/随机触发 + 触发配置可解析 + 已指定浏览器
 
     被管理端下架封禁的工作流恒为不可调度（见 docs/rpa-内容下架封禁计划书.md）。
     """
@@ -106,9 +208,11 @@ def is_schedulable(workflow: UserWorkflow) -> bool:
         return False
     if not workflow.is_enabled:
         return False
-    if workflow.trigger_type != "cron":
-        return False
     if not has_target_browser(workflow):
+        return False
+    if workflow.trigger_type == "random":
+        return resolve_random_window(workflow.trigger_config) is not None
+    if workflow.trigger_type != "cron":
         return False
     cron = extract_cron(workflow)
     return bool(cron) and validate_cron(cron or "")
@@ -125,17 +229,57 @@ def remove_workflow_job(workflow_id: str) -> bool:
         return False
 
 
+def _register_random_job(workflow: UserWorkflow, next_run: datetime) -> None:
+    """为随机触发工作流注册一次性任务（到点执行后由回调重新随机下一次）"""
+    scheduler_manager_ist.add_date_job(
+        func=run_workflow_job,
+        run_date=next_run,
+        id=job_id_of(workflow.workflow_id),
+        name=f"工作流: {workflow.name}",
+        replace_existing=True,
+        kwargs={"workflow_id": workflow.workflow_id},
+    )
+
+
+async def _sync_random_workflow_job(workflow: UserWorkflow) -> bool:
+    """同步随机触发工作流的一次性调度任务
+
+    已落库且仍在未来、且落在当前随机时间段内的 ``next_run_at`` 直接复用，
+    避免服务重启 / 改无关字段时每次重新随机。
+    """
+    window = resolve_random_window(workflow.trigger_config)
+    if window is None:
+        return False
+    now = datetime.now()
+    next_run = workflow.next_run_at
+    if next_run is None or next_run <= now or not window.contains(next_run):
+        next_run = pick_random_run_time(window, now)
+    try:
+        _register_random_job(workflow, next_run)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            f"[WorkflowScheduler] 注册随机调度任务失败: {workflow.workflow_id}, {exc}"
+        )
+        return False
+    if next_run != workflow.next_run_at:
+        await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=next_run)
+    return True
+
+
 async def sync_workflow_job(workflow: UserWorkflow) -> bool:
     """按工作流当前配置同步调度任务（注册或移除），并刷新 next_run_at
 
     Returns:
-        True 表示当前处于「已注册定时任务」状态
+        True 表示当前处于「已注册调度任务」状态
     """
     if not is_schedulable(workflow):
         remove_workflow_job(workflow.workflow_id)
         if workflow.next_run_at is not None:
             await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=None)
         return False
+
+    if workflow.trigger_type == "random":
+        return await _sync_random_workflow_job(workflow)
 
     cron = extract_cron(workflow) or ""
     next_run = compute_next_run(cron)
@@ -172,9 +316,15 @@ async def disable_workflow_schedule(workflow: UserWorkflow) -> bool:
     Returns:
         True 表示本次确实关闭了定时执行；False 表示该工作流本来就没有定时执行。
     """
-    if not workflow.is_enabled or workflow.trigger_type != "cron":
+    if not workflow.is_enabled:
         return False
-    if not extract_cron(workflow):
+    if workflow.trigger_type == "cron":
+        if not extract_cron(workflow):
+            return False
+    elif workflow.trigger_type == "random":
+        if resolve_random_window(workflow.trigger_config) is None:
+            return False
+    else:
         return False
 
     updated = await workflow_crud_svr.update(id=workflow.id, is_enabled=False)
@@ -234,12 +384,21 @@ async def run_workflow_job(workflow_id: str) -> None:
         )
         logger.info(f"[WorkflowScheduler] 已启动定时运行: run={run_id}")
 
-        # 运行后刷新下次触发时间（跨天 / 表达式变更场景）
-        cron = extract_cron(workflow)
-        if cron:
-            await workflow_crud_svr.update_run_state(
-                id=workflow.id, next_run_at=compute_next_run(cron)
-            )
+        # 运行后刷新下次触发时间（跨天 / 表达式变更场景）；随机触发则重新随机下一次
+        if workflow.trigger_type == "random":
+            window = resolve_random_window(workflow.trigger_config)
+            if window is not None and workflow.is_enabled:
+                next_run = pick_random_run_time(window, datetime.now())
+                _register_random_job(workflow, next_run)
+                await workflow_crud_svr.update_run_state(
+                    id=workflow.id, next_run_at=next_run
+                )
+        else:
+            cron = extract_cron(workflow)
+            if cron:
+                await workflow_crud_svr.update_run_state(
+                    id=workflow.id, next_run_at=compute_next_run(cron)
+                )
     except Exception as exc:  # noqa: BLE001 - 调度回调必须吞异常
         logger.exception(
             f"[WorkflowScheduler] 定时执行工作流异常: {workflow_id}, {exc}"
@@ -248,11 +407,17 @@ async def run_workflow_job(workflow_id: str) -> None:
 
 __all__ = [
     "JOB_ID_PREFIX",
+    "RANDOM_SCOPE_HOURS",
+    "RANDOM_SCOPE_CUSTOM",
+    "RandomWindow",
     "job_id_of",
     "extract_cron",
     "validate_cron",
     "build_cron_trigger",
     "compute_next_run",
+    "resolve_random_window",
+    "validate_random_config",
+    "pick_random_run_time",
     "has_target_browser",
     "is_schedulable",
     "remove_workflow_job",
