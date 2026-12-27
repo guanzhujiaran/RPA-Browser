@@ -26,7 +26,8 @@
         "captcha_wait_done": false,
         "captcha_abort": false,
         "reply_not_sent_streak": 0,
-        "reply_circuit_open": false
+        "reply_circuit_open": false,
+        "self_nickname": ""
       }
     },
     {
@@ -140,10 +141,21 @@
     {
       "params": {
         "state": "visible",
-        "timeout": 8000,
+        "timeout": 15000,
         "locator": {
           "value": ".upinfo-detail__top .nickname"
-        }
+        },
+        "fallbacks": [
+          {
+            "value": ".upinfo-detail .nickname"
+          },
+          {
+            "value": ".upinfo-detail__name .nickname"
+          },
+          {
+            "value": ".upinfo-detail__top h1"
+          }
+        ]
       },
       "action_id": "wait",
       "action_type": "wait",
@@ -167,7 +179,8 @@
             "params": {
               "timeout": 5000,
               "locator": {
-                "value": ".upinfo-detail__top .nickname"
+                "value": ".upinfo-detail__top .nickname, .upinfo-detail .nickname, .upinfo-detail__name .nickname, .upinfo-detail__top h1",
+                "pick": "first"
               },
               "fail_on_empty": true
             },
@@ -177,6 +190,13 @@
               "self_nickname"
             ],
             "on_error": "continue"
+          },
+          {
+            "params": {
+              "message": "当前账号昵称={{self_nickname}}"
+            },
+            "action_id": "print",
+            "action_type": "print"
           }
         ],
         "FalseBranch": [
@@ -191,13 +211,6 @@
       },
       "action_id": "if_else",
       "action_type": "if_else"
-    },
-    {
-      "params": {
-        "message": "当前账号昵称={{self_nickname}}"
-      },
-      "action_id": "print",
-      "action_type": "print"
     },
     {
       "params": {

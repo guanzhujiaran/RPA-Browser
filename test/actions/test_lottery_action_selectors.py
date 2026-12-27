@@ -270,15 +270,59 @@ class TestSelectorsStatic:
         )
 
     def test_space_nickname_selector_used(self, action_data):
-        """空间页昵称取值必须用 .upinfo-detail__top .nickname（wait + get_text 各一处）"""
+        """空间页昵称取值必须以 .upinfo-detail__top .nickname 为主（wait + get_text 各一处）
+
+        允许 get_text 把备用选择器拼进同一条 CSS 候选链（平铺模式只认 locator，
+        不消费 fallbacks），主选择器仍是第一优先级。
+        """
         selectors = [
             _locator_value(step)
             for _, step in _iter_steps(action_data["steps"])
         ]
-        hits = [s for s in selectors if s == SPACE_NICKNAME_SELECTOR]
+        hits = [
+            s for s in selectors
+            if s and s.split(",")[0].strip() == SPACE_NICKNAME_SELECTOR
+        ]
         assert len(hits) == 2, (
-            f"期望 wait + get_text 各一处 {SPACE_NICKNAME_SELECTOR}，实际 {len(hits)} 处"
+            f"期望 wait + get_text 各一处以 {SPACE_NICKNAME_SELECTOR} 为主的选择器，"
+            f"实际 {len(hits)} 处"
         )
+
+    def test_nickname_print_inside_true_branch(self, action_data):
+        """昵称缺失时不得出现引用 {{self_nickname}} 的顶层 print
+
+        2026-12-27 run 140ac59db12e4a3f8cacee69aae35945：wait 超时后
+        self_nickname 未赋值，顶层 print 触发 TemplateResolveError 导致整轮中止。
+        """
+        prints = [
+            step for step in action_data["steps"]
+            if step.get("action_id") == "print"
+        ]
+        assert not any(
+            "self_nickname" in str((step.get("params") or {}).get("message", ""))
+            for step in prints
+        ), "顶层 print 禁止引用 self_nickname，必须移入 nick_ready 的 TrueBranch"
+
+        nick_if = next(
+            step
+            for step in action_data["steps"]
+            if step.get("action_id") == "if_else"
+            and (step.get("params") or {}).get("condition", {})
+            .get("condition", {})
+            .get("field") == "nick_ready"
+        )
+        assert (action_data["steps"][0].get("input_vars") or {}).get(
+            "self_nickname"
+        ) == "", (
+            "首步需预置 self_nickname 空串：既避免模板严格解析失败，也让第三方"
+            "评论循环的 self_nickname == '' break_condition 在昵称缺失时生效"
+        )
+        true_branch = nick_if["params"]["TrueBranch"]
+        assert any(
+            "self_nickname" in str((s.get("params") or {}).get("message", ""))
+            for s in true_branch
+            if s.get("action_id") == "print"
+        ), "TrueBranch 内应打印获取到的昵称"
 
     def test_login_detection_still_waits_avatar_wrap(self, action_data):
         """登录检测仍以 `.header-avatar-wrap`（头像容器，确实存在）为准"""
