@@ -68,6 +68,7 @@ EXCLUDED_OPERATIONS: Final[tuple[str, ...]] = (
     "report_webrtc_visibility_api_v1_rpa_browser_control_webrtc_visibility_post",
     "set_webrtc_paused_api_v1_rpa_browser_control_webrtc_pause_post",
     "webrtc_viewer_heartbeat_api_v1_rpa_browser_control_webrtc_heartbeat_post",
+    "dispatch_webrtc_input_api_v1_rpa_browser_control_webrtc_input_post",
 )
 
 #: 管理端守卫依赖（``app/utils/depends/admin_depends.py``）：命中即视为管理员接口。

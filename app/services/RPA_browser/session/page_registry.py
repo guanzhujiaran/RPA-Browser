@@ -421,6 +421,20 @@ class PageRegistry:
                 return alias
         return None
 
+    def owner_run_id_of(self, key: SessionKey, page: Page) -> str | None:
+        """反查页面归属的运行 ID（``main`` / 未归属返回 None）。
+
+        供直播页面只读状态判断：即使工作流刚 ``open_page`` 尚未执行动作，
+        该别名页也归属该运行、应视为工作流占用。
+        """
+        session = self._sessions.get(key)
+        if session is None:
+            return None
+        for entry in session.entries.values():
+            if entry.page is page:
+                return entry.owner_run_id or None
+        return None
+
     def is_referenced(self, key: SessionKey, page: Page) -> bool:
         """该页面是否被工作流/别名引用（被引用则不允许手动关闭）。"""
         return self.find_alias(key, page) is not None

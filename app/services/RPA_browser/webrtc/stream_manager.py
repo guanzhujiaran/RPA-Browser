@@ -255,6 +255,34 @@ class WebRTCStreamManager:
         """按观看者 id 查找（O(1)）"""
         return self._viewers.get(viewer_id)
 
+    def get_page_for_viewer(self, viewer_id: str) -> Optional["Page"]:
+        """取观看者当前绑定的页面（供直播直接交互派发输入）。
+
+        优先帧源绑定的页面：页面崩溃重建后 ``session.all_pages`` 的下标可能已漂移，
+        而帧源已经重绑到真正的新页。帧源缺失时依次回退最近绑定页、会话页列表。
+        页面不可用（已关闭 / 崩溃）时返回 None，由调用方按 PAGE_CLOSED 处理。
+        """
+        viewer = self._viewers.get(viewer_id)
+        if viewer is None:
+            return None
+
+        source = self._sources.get(viewer.page_index)
+        if source is not None and is_usable(source.page):
+            return source.page
+
+        last_page = self._last_page.get(viewer.page_index)
+        if last_page is not None and is_usable(last_page):
+            return last_page
+
+        session = self.session
+        if session is not None:
+            pages = session.all_pages
+            if 0 <= viewer.page_index < len(pages):
+                page = pages[viewer.page_index]
+                if is_usable(page):
+                    return page
+        return None
+
     def get_viewer_by_stream_key(self, stream_key: str) -> Optional[ViewerStream]:
         """按 stream_key 查找（O(1)，供 answer / 候选等信令端点使用）"""
         return self._viewers_by_key.get(stream_key)

@@ -251,6 +251,63 @@ class LiveService:
         entry.active_workflow_runs.add(run_id)
         return True
 
+    def mark_workflow_page(
+        self,
+        mid: int | str,
+        browser_id: int | str,
+        run_id: str,
+        page: Page,
+    ) -> bool:
+        """标记某页面正被运行中的工作流使用（页面级只读）。
+
+        仅当 ``run_id`` 属于该会话的活跃工作流运行时才记录，单步调试（只 pin 不
+        进入 ``active_workflow_runs``）不会把页面置为只读。
+
+        Returns:
+            bool: 成功记录返回 True；会话 / 运行不存在或页面为空返回 False
+        """
+        if page is None:
+            return False
+        entry = self._browser_sessions.get(self._get_session_key(mid, browser_id))
+        if entry is None:
+            return False
+        run_key = str(run_id or "")
+        if not run_key or run_key not in entry.active_workflow_runs:
+            return False
+        entry.active_workflow_run_pages.setdefault(run_key, set()).add(id(page))
+        return True
+
+    def is_page_workflow_locked(
+        self,
+        mid: int | str,
+        browser_id: int | str,
+        page: Page | None,
+    ) -> bool:
+        """该页面当前是否被运行中的工作流占用（直播页面级只读）。"""
+        if page is None:
+            return False
+        entry = self._browser_sessions.get(self._get_session_key(mid, browser_id))
+        if entry is None or not entry.is_workflow_running:
+            return False
+
+        page_id = id(page)
+        for run_id, page_ids in entry.active_workflow_run_pages.items():
+            if run_id in entry.active_workflow_runs and page_id in page_ids:
+                return True
+
+        # 别名页：工作流 open_page 后尚未执行动作时也应视为占用
+        try:
+            from app.services.RPA_browser.session.page_registry import (
+                page_registry,
+            )
+
+            owner_run_id = page_registry.owner_run_id_of(
+                (int(mid), int(browser_id)), page
+            )
+        except (TypeError, ValueError):
+            owner_run_id = None
+        return bool(owner_run_id and owner_run_id in entry.active_workflow_runs)
+
     def end_workflow_run(
         self, mid: int | str, browser_id: int | str, run_id: str = ""
     ) -> bool:
@@ -273,8 +330,10 @@ class LiveService:
             return False
         if run_id:
             entry.active_workflow_runs.discard(str(run_id))
+            entry.active_workflow_run_pages.pop(str(run_id), None)
         else:
             entry.active_workflow_runs.clear()
+            entry.active_workflow_run_pages.clear()
         return True
 
     async def _check_session_cleanup(self):

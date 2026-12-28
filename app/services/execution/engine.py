@@ -469,6 +469,8 @@ class ExecutionEngine:
                 start,
                 replaced_params=merged,
             )
+        # 记录工作流正在使用的页面（页面级只读状态展示 / 直播输入校验）
+        live_service.mark_workflow_page(mid, browser_id, execution_id, resolved_page)
 
         action: BaseAction = action_class.new_action(
             mid=mid,
@@ -625,6 +627,9 @@ class ExecutionEngine:
         if registry_key is not None:
             page_registry.set_page(
                 registry_key, page_alias, new_page, owner_run_id=owner_run_id
+            )
+            live_service.mark_workflow_page(
+                registry_key[0], registry_key[1], owner_run_id, new_page
             )
         action.page = new_page
 

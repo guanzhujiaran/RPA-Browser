@@ -601,6 +601,10 @@ async def run_workflow(
         page = await entry.browser_session.get_current_page()
         # 默认页面绑定为别名 main：步骤可用 params.page 引用其它页
         page_registry.bind_main((mid, target_browser_id), page)
+        # 初始页即进入工作流占用：直播画面据此显示「工作流运行中 · 只读」
+        live_service.mark_workflow_page(
+            mid, target_browser_id, run.run_id, page
+        )
 
         req = WorkflowExecutionRequest(
             mid=mid,

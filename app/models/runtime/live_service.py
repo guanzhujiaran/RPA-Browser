@@ -44,6 +44,9 @@ class BrowserSessionEntry:
     # 与 pin_count 的区别：pin 无法区分「工作流执行」与「用户单步调试」（两者都会 pin），
     # 因此执行期互斥（有工作流运行时禁止调试、放行直播）必须依赖本字段。
     active_workflow_runs: set[str] = field(default_factory=set)
+    # 工作流正在使用的页面（page id -> run_id 集合的等价反向记录）：
+    # run_id -> {id(page)}，供直播画面 / 页面列表按页判断「工作流只读」。
+    active_workflow_run_pages: dict[str, set[int]] = field(default_factory=dict)
 
     @property
     def workflow_run_id(self) -> str | None:

@@ -51,6 +51,12 @@ async def get_pages_list(
             return success_response(data=PagesListResponse())
         # 🔑 调用 service 层方法获取页面列表（包含是否激活）
         pages = await entry.browser_session.get_all_page_infos()
+        # 页面级工作流只读状态：逐页标记是否有运行中的工作流正在使用该页
+        all_pages = entry.browser_session.all_pages
+        for page_info, page in zip(pages, all_pages):
+            page_info.workflow_running = live_service.is_page_workflow_locked(
+                mid, browser_id, page
+            )
 
         return success_response(data=PagesListResponse(pages=pages))
     except Exception as e:

@@ -144,6 +144,7 @@ class BrowserControlRouterPath(StrEnumAutoDoc):
     webrtc_visibility = "/webrtc/visibility"
     webrtc_pause = "/webrtc/pause"
     webrtc_heartbeat = "/webrtc/heartbeat"  # 观看者保活（多观看者并发直播）
+    webrtc_input = "/webrtc/input"  # 直播画面直接鼠标 / 点击操作
 
 
 class UserBrowserDefaultSettingRouterPath(StrEnumAutoDoc):

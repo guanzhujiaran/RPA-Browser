@@ -18,8 +18,13 @@ from app.models.router.router_prefix import BrowserControlRouterPath
 from app.services.RPA_browser.session.live_service import LiveService
 from app.services.RPA_browser.webrtc.stream_manager import WebRTCStreamManager
 from app.services.RPA_browser.webrtc.viewer_stream import ViewerStream
+from app.services.RPA_browser.webrtc.live_input import LiveInputCommand, apply_live_input
+from app.models.common.exceptions.base_exception import BrowserNotStartedException
 from app.utils.depends.client_context import ClientContext, get_client_context
-from app.utils.depends.security_depends import verify_browser_ownership_or_admin
+from app.utils.depends.security_depends import (
+    verify_browser_ownership,
+    verify_browser_ownership_or_admin,
+)
 from app.utils.depends.vip_depends import is_vip_user
 from bili_common.models.depends import BrowserReqAuthInfo
 from app.models.runtime.webrtc_models import (
@@ -28,7 +33,9 @@ from app.models.runtime.webrtc_models import (
 )
 from app.config import settings
 from ..base import new_webrtc_router
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from typing import Literal
+import time
 
 router = new_webrtc_router()
 
@@ -103,6 +110,49 @@ class WebRTCHeartbeatRequest(BaseModel):
     """观看者保活（多观看者并发直播）"""
 
     viewer_id: str = Field(min_length=1, max_length=64, description="观看者标识")
+
+
+class WebRTCInputRequest(BaseModel):
+    """直播画面直接鼠标 / 点击操作"""
+
+    viewer_id: str = Field(min_length=1, max_length=64, description="观看者标识")
+    action: Literal["move", "click", "wheel", "text", "key"] = Field(
+        description="输入类型：move / click / wheel / text / key"
+    )
+    x: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="归一化 X 坐标（0~1，move/click 必填）"
+    )
+    y: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="归一化 Y 坐标（0~1，move/click 必填）"
+    )
+    button: Literal["left", "right", "middle"] = Field(
+        default="left", description="鼠标按键：left / right / middle"
+    )
+    click_count: int = Field(default=1, ge=1, le=3, description="点击次数（1~3）")
+    delta_x: float = Field(
+        default=0.0, ge=-10000, le=10000, description="水平滚动像素（wheel 使用）"
+    )
+    delta_y: float = Field(
+        default=0.0, ge=-10000, le=10000, description="垂直滚动像素（wheel 使用）"
+    )
+    text: str = Field(
+        default="", max_length=5000, description="要键入的文本（text 使用）"
+    )
+    key: str = Field(
+        default="", max_length=100, description="按键 / 组合键（key 使用）"
+    )
+
+    @model_validator(mode="after")
+    def _validate_by_action(self) -> "WebRTCInputRequest":
+        if self.action in ("move", "click") and (self.x is None or self.y is None):
+            raise ValueError("move / click 必须提供 x、y 归一化坐标")
+        if self.action == "wheel" and self.delta_x == 0 and self.delta_y == 0:
+            raise ValueError("wheel 至少需要 delta_x / delta_y 之一")
+        if self.action == "text" and not self.text:
+            raise ValueError("text 必须提供非空 text")
+        if self.action == "key" and not self.key.strip():
+            raise ValueError("key 必须提供非空 key")
+        return self
 
 
 # ── 辅助：获取 WebRTC 管理器 ──
@@ -667,3 +717,86 @@ async def webrtc_viewer_heartbeat(
     except Exception as e:
         logger.error(f"观看者心跳处理失败: {e}")
         return error_response(code=ResponseCode.WEBRTC_STATUS_FAILED, msg=str(e))
+
+
+@router.post(
+    BrowserControlRouterPath.webrtc_input,
+    summary="直播画面直接点击 / 鼠标操作",
+)
+async def dispatch_webrtc_input(
+    req: WebRTCInputRequest,
+    browser_req: BrowserReqAuthInfo = Depends(verify_browser_ownership),
+):
+    """把观看者在直播画面上的点击 / 移动 / 滚轮操作派发到其观看的页面。
+
+    仅浏览器归属者可调用（监管观看为强制只读）；请求携带 ``viewer_id``，
+    按观看者当前绑定的页面派发，避免把输入落到其他观看者的页面上。
+    """
+    try:
+        webrtc_mgr, _, owner_mid, is_admin_view = _resolve_session(browser_req)
+        if is_admin_view:
+            return error_response(
+                code=ResponseCode.FORBIDDEN, msg="监管观看为只读模式，不能操作页面"
+            )
+        if webrtc_mgr is None:
+            return error_response(
+                code=ResponseCode.BROWSER_NOT_STARTED,
+                msg="浏览器未启动或已停止",
+            )
+
+        try:
+            entry = live_service.get_browser_session_entry(
+                owner_mid, browser_req.browser_id
+            )
+        except BrowserNotStartedException:
+            return error_response(
+                code=ResponseCode.BROWSER_NOT_STARTED,
+                msg="浏览器未启动或已停止",
+            )
+
+        viewer, err = _resolve_viewer(webrtc_mgr, req.viewer_id)
+        if viewer is None:
+            return error_response(code=ResponseCode.WEBRTC_STREAM_NOT_ACTIVE, msg=err)
+
+        page = webrtc_mgr.get_page_for_viewer(req.viewer_id)
+        if page is None:
+            return error_response(
+                code=ResponseCode.PAGE_CLOSED, msg="观看的页面已关闭或不可用"
+            )
+        # 页面级工作流只读：仅阻止操作被工作流占用的页面，其它页面仍可手动操作
+        if live_service.is_page_workflow_locked(
+            owner_mid, browser_req.browser_id, page
+        ):
+            return error_response(
+                code=ResponseCode.BROWSER_WORKFLOW_RUNNING,
+                msg="该页面正在运行工作流，暂不支持手动操作",
+            )
+
+        command = LiveInputCommand(
+            action=req.action,
+            x=req.x,
+            y=req.y,
+            button=req.button,
+            click_count=req.click_count,
+            delta_x=req.delta_x,
+            delta_y=req.delta_y,
+            text=req.text,
+            key=req.key,
+        )
+        await apply_live_input(page, command)
+
+        # 鼠标移动按 2 秒节流刷新活跃时间，点击 / 滚轮每次刷新
+        if req.action != "move" or int(time.time()) - int(entry.last_activity) >= 2:
+            await live_service.touch(
+                owner_mid, browser_req.browser_id, source="webrtc_input"
+            )
+        return success_response(msg="直播画面操作已派发")
+
+    except ValueError as e:
+        return error_response(code=ResponseCode.INVALID_PARAM, msg=str(e))
+    except Exception as e:
+        logger.error(
+            f"直播画面操作失败: browser_id={browser_req.browser_id}, "
+            f"viewer={req.viewer_id}, action={req.action}, error={e}"
+        )
+        return error_response(code=ResponseCode.INTERNAL_ERROR, msg=f"页面操作失败: {e}")

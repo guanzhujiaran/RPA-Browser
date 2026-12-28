@@ -465,6 +465,10 @@ class PageInfo(SQLModel):
     url: str = Field(description="页面URL")
     title: str = Field(description="页面标题")
     is_closed: bool = Field(default=False, description="是否已关闭")
+    workflow_running: bool = Field(
+        default=False,
+        description="是否有工作流正在操作该页面（页面级只读，禁止手动直接操作）",
+    )
 
 
 class PagesListResponse(SQLModel):
