@@ -24,7 +24,9 @@ from app.models.execution.action_param_models import (
 )
 from app.models.execution.action_result_models import SwitchPageResult
 from app.models.execution.builtin_action_types import BuiltinActionType
+from app.services.RPA_browser.session.live_service import live_service
 from app.services.RPA_browser.session.page_registry import (
+    DEFAULT_PAGE_ALIAS,
     PageRegistryError,
     page_registry,
 )
@@ -231,9 +233,16 @@ class ClosePageAction(BaseAction[ClosePageParams]):
 
         page = pages[page_index]
         alias = page_registry.find_alias(key, page)
-        if alias:
+        # main 是会话默认页：bind_main 后长期登记且 owner_run_id=""，不能仅凭
+        # 别名存在就判定为「工作流占用」（否则没跑工作流也关不掉）。只有
+        # 工作流 open_page 出来的别名页，或正被活跃工作流使用的页面才拒绝手动关闭。
+        workflow_occupied = (
+            alias is not None and alias != DEFAULT_PAGE_ALIAS
+        ) or live_service.is_page_workflow_locked(key[0], key[1], page)
+        if workflow_occupied:
+            locked_alias = alias or DEFAULT_PAGE_ALIAS
             return _fail(
-                f"页面 {alias!r} 正在被工作流使用，不能手动关闭"
+                f"页面 {locked_alias!r} 正在被工作流使用，不能手动关闭"
                 "（请先停止对应工作流或用 close_page 动作关闭）"
             )
         if page.is_closed():

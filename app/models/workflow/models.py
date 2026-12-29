@@ -102,6 +102,7 @@ from app.models.workflow.workflow_responses import (
     WorkflowRunLogDetailResponse,
     WorkflowRunLogItemResponse,
     WorkflowRunStopResponse,
+    WorkflowRandomizeResponse,
     WorkflowSyncResponse,
 )
 
@@ -118,6 +119,7 @@ __all__ = [
     "WorkflowListRequest",
     "WorkflowExecuteRequest",
     "WorkflowDetailResponse",
+    "WorkflowRandomizeResponse",
     "WorkflowListItemResponse",
     "WorkflowCreateResponse",
     "WorkflowDuplicateResponse",

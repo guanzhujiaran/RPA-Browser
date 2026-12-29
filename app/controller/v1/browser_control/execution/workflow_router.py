@@ -44,6 +44,9 @@ from app.services.execution.workflow_scheduler import (
     remove_workflow_job,
     compute_next_run,
     disable_workflow_schedule,
+    resolve_random_window,
+    reroll_random_next_run,
+    has_target_browser,
 )
 from app.services.execution.workflow_runner import (
     finalize_run_after_task,
@@ -63,6 +66,7 @@ from app.models.workflow.models import (
     WorkflowUpdateRequest,
     WorkflowListRequest,
     WorkflowDetailResponse,
+    WorkflowRandomizeResponse,
     WorkflowListItemResponse,
     WorkflowCreateResponse,
     WorkflowDuplicateRequest,
@@ -647,6 +651,53 @@ async def update_workflow(
             created_at=model.created_at,
             updated_at=model.updated_at,
             **_upstream_sync_kwargs(model, sync_flags.get(model.id)),
+        )
+    )
+
+
+@router.post(
+    BrowserControlRouterPath.workflows_randomize_next_run,
+    summary="手动重新随机下一次运行时间",
+)
+async def randomize_workflow_next_run(
+    request: WorkflowIdRequest,
+    auth: AuthInfo = Depends(get_auth_info_from_header),
+) -> StandardResponse[WorkflowRandomizeResponse]:
+    """为开启中的随机触发工作流手动重新抽取下一次运行时间并落库"""
+    existing = await workflow_crud_svr.get_by_id(request.id)
+    if not existing or str(existing.mid) != str(auth.mid):
+        return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在或无权限")
+    if existing.is_banned:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            f"该工作流已被下架封禁（原因：{existing.ban_reason or '未提供'}），无法修改",
+        )
+    if existing.trigger_type != "random":
+        return error_response(
+            ResponseCode.INVALID_PARAM, "仅随机触发的工作流支持重新随机下次运行时间"
+        )
+    if resolve_random_window(existing.trigger_config) is None:
+        return error_response(
+            ResponseCode.INVALID_PARAM, "随机时间段配置缺失或非法，请先编辑工作流"
+        )
+    if not existing.is_enabled:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR, "随机调度已暂停，请先恢复随机调度"
+        )
+    if not has_target_browser(existing):
+        return error_response(
+            ResponseCode.BUSINESS_ERROR, "随机运行必须指定执行目标浏览器"
+        )
+    try:
+        next_run = await reroll_random_next_run(existing)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"重新随机下次运行时间失败: {existing.workflow_id}, {exc}")
+        return error_response(ResponseCode.BUSINESS_ERROR, "重新随机下次运行时间失败")
+    return success_response(
+        WorkflowRandomizeResponse(
+            id=existing.id,
+            workflow_id=existing.workflow_id,
+            next_run_at=next_run,
         )
     )
 

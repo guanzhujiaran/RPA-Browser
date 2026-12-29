@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import suppress
 from typing import Dict, List, Optional
 
@@ -114,6 +115,44 @@ class ProxyManager(AsyncObject):
         else:
             raise SplitError(f"Proxy Format ({self.proxy}) isnt supported")
 
+    async def _resolve_proxy_ip(
+        self, httpx_client: httpx.AsyncClient, get_ip_apis: List[str]
+    ) -> str:
+        """并发请求所有 IP 接口，返回第一个成功结果（其余请求立即取消）
+
+        串行探测时单个接口的连接超时（20s）会累加：代理出口对部分接口超时/502/504
+        时总耗时可达 50s+，会吃光浏览器启动预算。并发后总耗时取决于最快成功的接口。
+        """
+
+        async def fetch(api: str) -> str:
+            ip_request = await httpx_client.get(api, timeout=self.timeout)
+            data = ip_request.json()
+            ip = data.get("ip") if isinstance(data, dict) else None
+            if not ip:
+                raise ProxyCheckError(f"接口未返回 ip: {api}")
+            return str(ip)
+
+        tasks = [asyncio.create_task(fetch(api)) for api in get_ip_apis]
+        pending = set(tasks)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    if task.cancelled() or task.exception() is not None:
+                        continue
+                    return task.result()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        raise ProxyCheckError(
+            "Could not get IP-Address of Proxy (Proxy is Invalid/Timed Out)"
+        )
+
     async def check_proxy(self, httpx_client: httpx.AsyncClient) -> None:
         """
         Check the validity of the proxy by making HTTP requests to determine its properties.
@@ -134,15 +173,7 @@ class ProxyManager(AsyncObject):
             "https://l2.io/ip.json",
         ]
 
-        for get_ip_api in get_ip_apis:
-            with suppress(Exception):
-                ip_request = await httpx_client.get(get_ip_api, timeout=self.timeout)
-                ip = ip_request.json().get("ip")
-                break
-        else:
-            raise ProxyCheckError(
-                "Could not get IP-Address of Proxy (Proxy is Invalid/Timed Out)"
-            )
+        ip = await self._resolve_proxy_ip(httpx_client, get_ip_apis)
 
         get_geo_apis = {
             "http://ip-api.com/json/<IP>": [

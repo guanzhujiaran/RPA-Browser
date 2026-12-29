@@ -9,6 +9,7 @@ from app.services.execution.workflow_scheduler import (
     has_target_browser,
     is_schedulable,
     pick_random_run_time,
+    plan_random_next_run,
     resolve_random_window,
     validate_random_config,
 )
@@ -161,6 +162,39 @@ def test_pick_random_run_time_custom_window() -> None:
         assert picked > now
         assert picked.date() in (now.date(), now.date() + timedelta(days=1))
         assert 22 <= picked.hour < 24
+
+
+def test_plan_random_next_run_reuses_persisted_future_time() -> None:
+    """服务重启后已落库且仍在未来的时间必须复用，不重新随机。"""
+    window = resolve_random_window({"random_scope": "morning"})
+    assert window is not None
+    now = datetime(2026, 12, 27, 8, 30, 0)
+    persisted = datetime(2026, 12, 27, 10, 15, 0)
+    plan = plan_random_next_run(persisted, window, now)
+    assert plan.next_run == persisted
+    assert not plan.is_catch_up
+
+
+def test_plan_random_next_run_catches_up_missed_time() -> None:
+    """停机期间错过落库时间：启动后立刻补跑一次，而不是重新随机。"""
+    window = resolve_random_window({"random_scope": "morning"})
+    assert window is not None
+    now = datetime(2026, 12, 27, 11, 0, 0)
+    persisted = datetime(2026, 12, 27, 9, 30, 0)
+    plan = plan_random_next_run(persisted, window, now)
+    assert plan.next_run == now
+    assert plan.is_catch_up
+
+
+def test_plan_random_next_run_rerolls_when_missing_or_out_of_window() -> None:
+    window = resolve_random_window({"random_scope": "morning"})
+    assert window is not None
+    now = datetime(2026, 12, 27, 8, 30, 15)
+    for persisted in (None, datetime(2026, 12, 27, 14, 0, 0)):
+        plan = plan_random_next_run(persisted, window, now)
+        assert not plan.is_catch_up
+        assert plan.next_run > now
+        assert window.contains(plan.next_run)
 
 
 def test_validate_random_config() -> None:

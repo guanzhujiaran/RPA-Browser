@@ -90,6 +90,7 @@ class BrowserControlRouterPath(StrEnumAutoDoc):
     workflows_get = "/workflows/get"
     workflows_create = "/workflows/create"
     workflows_update = "/workflows/update"
+    workflows_randomize_next_run = "/workflows/randomize-next-run"
     workflows_delete = "/workflows/delete"
     workflows_import = "/workflows/import"
     workflows_export = "/workflows/export"

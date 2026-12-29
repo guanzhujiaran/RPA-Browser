@@ -54,6 +54,15 @@ class RandomWindow:
         return self.start_hour <= moment.hour < self.end_hour
 
 
+@dataclass(frozen=True, slots=True)
+class RandomSchedulePlan:
+    """随机调度的下一次执行计划"""
+
+    next_run: datetime
+    #: True 表示落库时间已经过去（服务停机错过），需要尽快补跑一次
+    is_catch_up: bool = False
+
+
 def _is_hour_value(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 24
 
@@ -126,6 +135,27 @@ def pick_random_run_time(
         return earliest_today + timedelta(minutes=pick)
     tomorrow_first = day_start + timedelta(days=1, hours=window.start_hour)
     return tomorrow_first + timedelta(minutes=pick - today_count)
+
+
+def plan_random_next_run(
+    persisted_next_run: datetime | None,
+    window: RandomWindow,
+    now: datetime | None = None,
+) -> RandomSchedulePlan:
+    """计算随机调度的下一次执行计划（重启恢复的唯一决策入口）
+
+    - 已落库且在未来的时间且仍在当前时间段内：原样复用，保证服务重启后
+      仍按之前随机好的时间「准时」运行，不会每次重启都重新随机；
+    - 已落库但已经过期（服务停机期间错过）：立刻补跑一次（is_catch_up=True），
+      运行回调里再重新随机下一次；
+    - 未落库 / 已不在当前时间段（配置被修改）：重新随机。
+    """
+    now = now or datetime.now()
+    if persisted_next_run is not None and window.contains(persisted_next_run):
+        if persisted_next_run > now:
+            return RandomSchedulePlan(next_run=persisted_next_run)
+        return RandomSchedulePlan(next_run=now, is_catch_up=True)
+    return RandomSchedulePlan(next_run=pick_random_run_time(window, now))
 
 
 
@@ -230,13 +260,18 @@ def remove_workflow_job(workflow_id: str) -> bool:
 
 
 def _register_random_job(workflow: UserWorkflow, next_run: datetime) -> None:
-    """为随机触发工作流注册一次性任务（到点执行后由回调重新随机下一次）"""
+    """为随机触发工作流注册一次性任务（到点执行后由回调重新随机下一次）
+
+    ``misfire_grace_time=None``：事件循环短暂繁忙 / 进程刚恢复时也照常补跑，
+    避免随机触发点因几秒延迟被调度器直接丢弃。
+    """
     scheduler_manager_ist.add_date_job(
         func=run_workflow_job,
         run_date=next_run,
         id=job_id_of(workflow.workflow_id),
         name=f"工作流: {workflow.name}",
         replace_existing=True,
+        misfire_grace_time=None,
         kwargs={"workflow_id": workflow.workflow_id},
     )
 
@@ -244,16 +279,14 @@ def _register_random_job(workflow: UserWorkflow, next_run: datetime) -> None:
 async def _sync_random_workflow_job(workflow: UserWorkflow) -> bool:
     """同步随机触发工作流的一次性调度任务
 
-    已落库且仍在未来、且落在当前随机时间段内的 ``next_run_at`` 直接复用，
-    避免服务重启 / 改无关字段时每次重新随机。
+    已落库且在未来的 ``next_run_at`` 直接复用（重启不重新随机）；
+    停机期间已错过的 ``next_run_at`` 会立刻补跑；其余情况重新随机并落库。
     """
     window = resolve_random_window(workflow.trigger_config)
     if window is None:
         return False
-    now = datetime.now()
-    next_run = workflow.next_run_at
-    if next_run is None or next_run <= now or not window.contains(next_run):
-        next_run = pick_random_run_time(window, now)
+    plan = plan_random_next_run(workflow.next_run_at, window)
+    next_run = plan.next_run
     try:
         _register_random_job(workflow, next_run)
     except Exception as exc:  # noqa: BLE001
@@ -261,9 +294,35 @@ async def _sync_random_workflow_job(workflow: UserWorkflow) -> bool:
             f"[WorkflowScheduler] 注册随机调度任务失败: {workflow.workflow_id}, {exc}"
         )
         return False
-    if next_run != workflow.next_run_at:
+    if plan.is_catch_up:
+        # 补跑时刻立即触发，落库保持原值由回调重随机后统一刷新，
+        # 避免「注册任务 → 立即触发 → 旧值回写」的竞态
+        logger.info(
+            f"[WorkflowScheduler] 随机计划在服务停机期间错过，启动后补跑一次: "
+            f"{workflow.workflow_id} (原定 {workflow.next_run_at})"
+        )
+    elif next_run != workflow.next_run_at:
         await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=next_run)
     return True
+
+
+async def reroll_random_next_run(workflow: UserWorkflow) -> datetime:
+    """手动重新随机下一次运行时间并落库 / 重注册调度任务
+
+    Raises:
+        ValueError: 随机时间段配置缺失或非法
+    """
+    window = resolve_random_window(workflow.trigger_config)
+    if window is None:
+        raise ValueError("随机触发时间段配置缺失或非法")
+    now = datetime.now()
+    next_run = pick_random_run_time(window, now)
+    _register_random_job(workflow, next_run)
+    await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=next_run)
+    logger.info(
+        f"[WorkflowScheduler] 手动重新随机下次运行时间: {workflow.workflow_id} -> {next_run}"
+    )
+    return next_run
 
 
 async def sync_workflow_job(workflow: UserWorkflow) -> bool:
@@ -378,13 +437,8 @@ async def run_workflow_job(workflow_id: str) -> None:
             )
             return
 
-        # 异步启动：立即返回 run_id，执行在后台 task 中进行，不阻塞调度线程
-        run_id = await launch_workflow_run(
-            workflow, trigger_source=WorkflowRunTriggerEnum.SCHEDULE
-        )
-        logger.info(f"[WorkflowScheduler] 已启动定时运行: run={run_id}")
-
-        # 运行后刷新下次触发时间（跨天 / 表达式变更场景）；随机触发则重新随机下一次
+        # 随机触发：先重新随机并落库下一次时间，再拉起本次运行，
+        # 保证即使本次运行启动过程异常，也不会在下次重启时被误判为「错过」而重复补跑
         if workflow.trigger_type == "random":
             window = resolve_random_window(workflow.trigger_config)
             if window is not None and workflow.is_enabled:
@@ -399,6 +453,12 @@ async def run_workflow_job(workflow_id: str) -> None:
                 await workflow_crud_svr.update_run_state(
                     id=workflow.id, next_run_at=compute_next_run(cron)
                 )
+
+        # 异步启动：立即返回 run_id，执行在后台 task 中进行，不阻塞调度线程
+        run_id = await launch_workflow_run(
+            workflow, trigger_source=WorkflowRunTriggerEnum.SCHEDULE
+        )
+        logger.info(f"[WorkflowScheduler] 已启动定时运行: run={run_id}")
     except Exception as exc:  # noqa: BLE001 - 调度回调必须吞异常
         logger.exception(
             f"[WorkflowScheduler] 定时执行工作流异常: {workflow_id}, {exc}"
@@ -410,6 +470,7 @@ __all__ = [
     "RANDOM_SCOPE_HOURS",
     "RANDOM_SCOPE_CUSTOM",
     "RandomWindow",
+    "RandomSchedulePlan",
     "job_id_of",
     "extract_cron",
     "validate_cron",
@@ -418,6 +479,8 @@ __all__ = [
     "resolve_random_window",
     "validate_random_config",
     "pick_random_run_time",
+    "plan_random_next_run",
+    "reroll_random_next_run",
     "has_target_browser",
     "is_schedulable",
     "remove_workflow_job",

@@ -24,6 +24,10 @@ from app.models.execution.action_params import normalize_composite_action_id
 from app.services.mq.rpc_notify import publish_notify
 
 
+#: update_run_state 中 next_run_at 的默认哨兵：区分「不修改」与「显式清空为 None」
+_UNSET_RUN_STATE: Any = object()
+
+
 def _log_debug_until(enabled: bool | None) -> datetime | None:
     """按配置计算调试模式到期时间；0 = 不自动关闭，保持 NULL。"""
     days = int(settings.workflow_log_debug_max_days or 0)
@@ -768,7 +772,7 @@ class WorkflowCrudService:
         id: int,
         status: str | None = None,
         last_run_at: datetime | None = None,
-        next_run_at: datetime | None = None,
+        next_run_at: datetime | None | object = _UNSET_RUN_STATE,
         last_run_success_count: int | None = None,
         last_run_total: int | None = None,
         last_run_resource_total: int | None = None,
@@ -784,7 +788,8 @@ class WorkflowCrudService:
             values["last_run_status"] = status
         if last_run_at is not None:
             values["last_run_at"] = last_run_at
-        if next_run_at is not None:
+        if next_run_at is not _UNSET_RUN_STATE:
+            # 显式传 None 时也要落库清空（暂停 / 停用调度时必须清除旧计划时间）
             values["next_run_at"] = next_run_at
         if last_run_success_count is not None:
             values["last_run_success_count"] = last_run_success_count

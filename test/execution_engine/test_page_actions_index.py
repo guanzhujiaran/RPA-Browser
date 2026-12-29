@@ -147,6 +147,41 @@ async def test_close_page_by_index_rejects_alias_page(context: FakeContext) -> N
     assert alias_page.closed is False
 
 
+async def test_close_page_allows_bound_main_without_workflow(
+    context: FakeContext,
+) -> None:
+    """main 登记为默认别名但无活跃工作流时，允许手动关闭（之前被误判占用）。"""
+    main = context.pages[0]
+    page_registry.bind_main(KEY, main)  # 工作流运行过的残留登记，owner 为空
+
+    action = make_action(ClosePageAction, main, {"page_index": 0})
+    result = await action._execute()
+
+    assert result.success is True
+    assert main.closed is True
+    assert result.data["closed"] is True
+
+
+async def test_close_page_rejects_page_locked_by_active_workflow(
+    context: FakeContext, monkeypatch
+) -> None:
+    """main 被活跃工作流占用时仍禁止手动关闭。"""
+    from app.services.RPA_browser.session.live_service import live_service
+
+    main = context.pages[0]
+    page_registry.bind_main(KEY, main)
+    monkeypatch.setattr(
+        live_service, "is_page_workflow_locked", lambda *args, **kwargs: True
+    )
+
+    action = make_action(ClosePageAction, main, {"page_index": 0})
+    result = await action._execute()
+
+    assert result.success is False
+    assert "不能手动关闭" in (result.error or "")
+    assert main.closed is False
+
+
 async def test_close_page_by_alias_still_works(context: FakeContext) -> None:
     """别名分支保持原语义：按别名关闭并释放容量。"""
     main = context.pages[0]

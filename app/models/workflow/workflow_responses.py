@@ -175,6 +175,14 @@ class WorkflowAdminListItemResponse(WorkflowListItemResponse):
     """管理端工作流列表项响应（mid 已由基类携带）"""
 
 
+class WorkflowRandomizeResponse(SQLModel):
+    """手动重新随机下一次运行时间的响应"""
+
+    id: int = Field(description="工作流数据库ID")
+    workflow_id: int = Field(description="工作流业务ID（雪花）")
+    next_run_at: datetime = Field(description="重新随机后的下一次运行时间（本地时间）")
+
+
 class WorkflowRunLogItemResponse(SQLModel):
     """工作流运行记录列表项"""
 
