@@ -40,6 +40,10 @@ RANDOM_SCOPE_HOURS: dict[str, tuple[int, int]] = {
     "evening": (18, 24),
 }
 RANDOM_SCOPE_CUSTOM = "custom"
+#: 手动指定下次运行时间写入 trigger_config 的一次性覆盖键（本地 naive ISO 字符串）
+MANUAL_NEXT_RUN_CONFIG_KEY = "manual_next_run"
+#: 手动指定的下次运行时间必须晚于当前时间的分钟数
+MANUAL_NEXT_RUN_MIN_MINUTES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +108,33 @@ def validate_random_config(trigger_config: Any) -> str | None:
         return "自定义随机时间段需要提供 0~24 的整数 start_hour / end_hour"
     if start_hour >= end_hour:
         return "自定义随机时间段的起始小时必须小于结束小时"
+    return None
+
+
+def to_local_naive(value: datetime) -> datetime:
+    """把可能带时区的 datetime 统一换算为本地 naive（与库内时间口径一致）"""
+    return value.astimezone().replace(tzinfo=None) if value.tzinfo is not None else value
+
+
+def parse_manual_next_run(trigger_config: Any) -> datetime | None:
+    """解析 trigger_config 中一次性手动指定的下次运行时间；缺失或非法返回 None"""
+    raw = (trigger_config or {}).get(MANUAL_NEXT_RUN_CONFIG_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return to_local_naive(datetime.fromisoformat(raw.strip()))
+    except ValueError:
+        return None
+
+
+def validate_manual_next_run(
+    next_run: datetime, now: datetime | None = None
+) -> str | None:
+    """校验手动指定的下次运行时间；返回错误信息（None 表示通过）"""
+    now = now or datetime.now()
+    earliest = now + timedelta(minutes=MANUAL_NEXT_RUN_MIN_MINUTES)
+    if to_local_naive(next_run) <= earliest:
+        return f"下次运行时间必须晚于当前时间 {MANUAL_NEXT_RUN_MIN_MINUTES} 分钟以上"
     return None
 
 
@@ -259,8 +290,8 @@ def remove_workflow_job(workflow_id: str) -> bool:
         return False
 
 
-def _register_random_job(workflow: UserWorkflow, next_run: datetime) -> None:
-    """为随机触发工作流注册一次性任务（到点执行后由回调重新随机下一次）
+def _register_date_job(workflow: UserWorkflow, next_run: datetime) -> None:
+    """为工作流注册一次性任务（随机触发 / 手动指定下次运行时间共用）
 
     ``misfire_grace_time=None``：事件循环短暂繁忙 / 进程刚恢复时也照常补跑，
     避免随机触发点因几秒延迟被调度器直接丢弃。
@@ -276,19 +307,70 @@ def _register_random_job(workflow: UserWorkflow, next_run: datetime) -> None:
     )
 
 
+async def _clear_manual_next_run(workflow: UserWorkflow) -> UserWorkflow:
+    """清除 trigger_config 中的一次性手动指定标记，返回同步后的工作流对象"""
+    config = dict(workflow.trigger_config or {})
+    config.pop(MANUAL_NEXT_RUN_CONFIG_KEY, None)
+    updated = await workflow_crud_svr.update(id=workflow.id, trigger_config=config)
+    if updated is not None:
+        return updated
+    workflow.trigger_config = config
+    return workflow
+
+
+async def set_manual_next_run(workflow: UserWorkflow, next_run: datetime) -> datetime:
+    """手动指定下一次运行时间并落库 / 重注册一次性调度任务
+
+    对 cron 与 random 工作流都是「一次性覆盖」：到点执行后分别恢复 cron 周期 /
+    按随机时间段重新抽取；服务重启时由 ``sync_workflow_job`` 复用该时间。
+
+    Raises:
+        ValueError: 时间不满足「晚于当前时间 5 分钟以上」
+    """
+    next_run = to_local_naive(next_run)
+    error = validate_manual_next_run(next_run)
+    if error:
+        raise ValueError(error)
+    config = dict(workflow.trigger_config or {})
+    config[MANUAL_NEXT_RUN_CONFIG_KEY] = next_run.isoformat()
+    _register_date_job(workflow, next_run)
+    await workflow_crud_svr.update(id=workflow.id, trigger_config=config)
+    await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=next_run)
+    logger.info(
+        f"[WorkflowScheduler] 手动设置下次运行时间: {workflow.workflow_id} -> {next_run}"
+    )
+    return next_run
+
+
 async def _sync_random_workflow_job(workflow: UserWorkflow) -> bool:
     """同步随机触发工作流的一次性调度任务
 
-    已落库且在未来的 ``next_run_at`` 直接复用（重启不重新随机）；
+    手动指定时间 / 已落库且在未来的 ``next_run_at`` 直接复用（重启不重新随机）；
     停机期间已错过的 ``next_run_at`` 会立刻补跑；其余情况重新随机并落库。
     """
     window = resolve_random_window(workflow.trigger_config)
     if window is None:
         return False
+    manual = parse_manual_next_run(workflow.trigger_config)
+    if manual is not None:
+        now = datetime.now()
+        if manual > now:
+            _register_date_job(workflow, manual)
+            if manual != workflow.next_run_at:
+                await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=manual)
+            return True
+        # 手动指定时间已在停机期间错过：与常规随机调度一致，启动后立刻补跑一次；
+        # 落库保持原值，由回调清除覆盖标记并重新随机下一次后统一刷新
+        logger.info(
+            f"[WorkflowScheduler] 手动指定的随机计划在服务停机期间错过，启动后补跑一次: "
+            f"{workflow.workflow_id} (原定 {manual})"
+        )
+        _register_date_job(workflow, now)
+        return True
     plan = plan_random_next_run(workflow.next_run_at, window)
     next_run = plan.next_run
     try:
-        _register_random_job(workflow, next_run)
+        _register_date_job(workflow, next_run)
     except Exception as exc:  # noqa: BLE001
         logger.error(
             f"[WorkflowScheduler] 注册随机调度任务失败: {workflow.workflow_id}, {exc}"
@@ -317,7 +399,9 @@ async def reroll_random_next_run(workflow: UserWorkflow) -> datetime:
         raise ValueError("随机触发时间段配置缺失或非法")
     now = datetime.now()
     next_run = pick_random_run_time(window, now)
-    _register_random_job(workflow, next_run)
+    if MANUAL_NEXT_RUN_CONFIG_KEY in (workflow.trigger_config or {}):
+        workflow = await _clear_manual_next_run(workflow)
+    _register_date_job(workflow, next_run)
     await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=next_run)
     logger.info(
         f"[WorkflowScheduler] 手动重新随机下次运行时间: {workflow.workflow_id} -> {next_run}"
@@ -339,6 +423,16 @@ async def sync_workflow_job(workflow: UserWorkflow) -> bool:
 
     if workflow.trigger_type == "random":
         return await _sync_random_workflow_job(workflow)
+
+    manual = parse_manual_next_run(workflow.trigger_config)
+    if manual is not None:
+        if manual > datetime.now():
+            _register_date_job(workflow, manual)
+            if manual != workflow.next_run_at:
+                await workflow_crud_svr.update_run_state(id=workflow.id, next_run_at=manual)
+            return True
+        # 手动指定时间已在停机期间错过：清理标记，回到常规 cron 周期
+        workflow = await _clear_manual_next_run(workflow)
 
     cron = extract_cron(workflow) or ""
     next_run = compute_next_run(cron)
@@ -437,22 +531,31 @@ async def run_workflow_job(workflow_id: str) -> None:
             )
             return
 
+        # 一次性手动指定时间已触发：先清除覆盖标记，再恢复原调度方式
+        had_manual_override = MANUAL_NEXT_RUN_CONFIG_KEY in (workflow.trigger_config or {})
+        if had_manual_override:
+            workflow = await _clear_manual_next_run(workflow)
+
         # 随机触发：先重新随机并落库下一次时间，再拉起本次运行，
         # 保证即使本次运行启动过程异常，也不会在下次重启时被误判为「错过」而重复补跑
         if workflow.trigger_type == "random":
             window = resolve_random_window(workflow.trigger_config)
             if window is not None and workflow.is_enabled:
                 next_run = pick_random_run_time(window, datetime.now())
-                _register_random_job(workflow, next_run)
+                _register_date_job(workflow, next_run)
                 await workflow_crud_svr.update_run_state(
                     id=workflow.id, next_run_at=next_run
                 )
         else:
             cron = extract_cron(workflow)
             if cron:
-                await workflow_crud_svr.update_run_state(
-                    id=workflow.id, next_run_at=compute_next_run(cron)
-                )
+                if had_manual_override:
+                    # 手动覆盖曾把 cron job 替换成一次性 date job，这里恢复 cron 周期
+                    await sync_workflow_job(workflow)
+                else:
+                    await workflow_crud_svr.update_run_state(
+                        id=workflow.id, next_run_at=compute_next_run(cron)
+                    )
 
         # 异步启动：立即返回 run_id，执行在后台 task 中进行，不阻塞调度线程
         run_id = await launch_workflow_run(
@@ -469,6 +572,8 @@ __all__ = [
     "JOB_ID_PREFIX",
     "RANDOM_SCOPE_HOURS",
     "RANDOM_SCOPE_CUSTOM",
+    "MANUAL_NEXT_RUN_CONFIG_KEY",
+    "MANUAL_NEXT_RUN_MIN_MINUTES",
     "RandomWindow",
     "RandomSchedulePlan",
     "job_id_of",
@@ -480,6 +585,10 @@ __all__ = [
     "validate_random_config",
     "pick_random_run_time",
     "plan_random_next_run",
+    "to_local_naive",
+    "parse_manual_next_run",
+    "validate_manual_next_run",
+    "set_manual_next_run",
     "reroll_random_next_run",
     "has_target_browser",
     "is_schedulable",

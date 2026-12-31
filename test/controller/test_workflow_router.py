@@ -736,3 +736,158 @@ class TestExecuteWorkflowInlineSteps:
         assert step.action_id == "llm"
         assert step.params == {"messages": "", "model": "gpt-4"}
         assert step.retry == 1
+
+
+@pytest.mark.anyio
+class TestSetNextRun:
+    """手动设置下次运行时间（须晚于当前时间 5 分钟以上，手动/随机时间共用同一接口）"""
+
+    @staticmethod
+    async def _create_scheduled_workflow(
+        trigger_type: str, trigger_config: dict, browser_id: int | None = 1
+    ) -> int:
+        from app.services.execution.crud_service import workflow_crud_svr
+
+        model = await workflow_crud_svr.create(
+            mid=TEST_MID,
+            name=f"设置下次时间-{trigger_type}",
+            custom_action_id=None,
+            trigger_type=trigger_type,
+            trigger_config=trigger_config,
+            browser_id=browser_id,
+        )
+        return model.id
+
+    async def test_rejects_time_within_five_minutes(self, client):
+        from datetime import datetime, timedelta
+
+        db_id = await self._create_scheduled_workflow("random", {"random_scope": "morning"})
+        too_soon = (datetime.now() + timedelta(minutes=3)).isoformat(timespec="seconds")
+        response = await client.post(
+            f"{PREFIX}/workflows/set-next-run",
+            json={"id": db_id, "next_run_at": too_soon},
+        )
+        data = response.json()
+        assert data["code"] == ResponseCode.INVALID_PARAM
+        assert "5 分钟" in data["msg"]
+
+    async def test_manual_next_run_for_random_and_cron(self, client):
+        from datetime import datetime, timedelta
+
+        from app.services.execution.workflow_scheduler import MANUAL_NEXT_RUN_CONFIG_KEY
+
+        future = (datetime.now() + timedelta(minutes=30)).replace(second=0, microsecond=0)
+        cases = [
+            ("random", {"random_scope": "morning"}),
+            ("cron", {"cron": "*/5 * * * *"}),
+        ]
+        for trigger_type, config in cases:
+            db_id = await self._create_scheduled_workflow(trigger_type, config)
+            response = await client.post(
+                f"{PREFIX}/workflows/set-next-run",
+                json={"id": db_id, "next_run_at": future.isoformat(timespec="seconds")},
+            )
+            data = response.json()
+            assert data["code"] == ResponseCode.SUCCESS, (trigger_type, data)
+            assert data["data"]["next_run_at"].startswith(future.strftime("%Y-%m-%dT%H:%M"))
+
+            detail = await client.post(f"{PREFIX}/workflows/get", json={"id": db_id})
+            detail_data = detail.json()["data"]
+            assert detail_data["trigger_config"][MANUAL_NEXT_RUN_CONFIG_KEY] == future.isoformat()
+
+    async def test_manual_trigger_is_rejected(self, client):
+        from datetime import datetime, timedelta
+
+        db_id = await self._create_scheduled_workflow("manual", {})
+        future = (datetime.now() + timedelta(minutes=30)).isoformat(timespec="seconds")
+        response = await client.post(
+            f"{PREFIX}/workflows/set-next-run",
+            json={"id": db_id, "next_run_at": future},
+        )
+        assert response.json()["code"] == ResponseCode.INVALID_PARAM
+
+    async def test_manual_random_survives_restart_and_resumes_random(self, client, monkeypatch):
+        """手动指定随机工作流下次时间 → 服务重启重建调度 → 到点执行后恢复随机抽取"""
+        from datetime import datetime, timedelta
+        from unittest.mock import AsyncMock
+
+        from app.services.execution import workflow_runner, workflow_scheduler
+        from app.services.execution.crud_service import workflow_crud_svr
+        from app.scheduler_manager import scheduler_manager_ist
+        from app.models.database.workflow.models import WorkflowRunTriggerEnum
+
+        # 随机窗口 morning（06:00-12:00），手动指定到窗口外的时间也应生效
+        db_id = await self._create_scheduled_workflow("random", {"random_scope": "morning"})
+        workflow = await workflow_crud_svr.get_by_id(db_id)
+        future = (datetime.now() + timedelta(hours=2)).replace(second=0, microsecond=0)
+        await workflow_scheduler.set_manual_next_run(workflow, future)
+
+        # 模拟服务重启：启动调度器（与真实运行时一致），清空内存中的 job 后按库重建
+        job_id = workflow_scheduler.job_id_of(workflow.workflow_id)
+        scheduler_manager_ist.start()
+        try:
+            scheduler_manager_ist.remove_job(job_id)
+            assert await workflow_scheduler.register_all_workflow_jobs() >= 1
+            job = scheduler_manager_ist.scheduler.get_job(job_id)
+            assert job is not None
+            assert job.trigger.run_date.replace(tzinfo=None) == future
+
+            # 模拟到点触发：不实际拉起浏览器，只验证调度回调行为
+            launch = AsyncMock(return_value="run-after-restart")
+            monkeypatch.setattr(workflow_runner, "launch_workflow_run", launch)
+            monkeypatch.setattr(workflow_scheduler, "launch_workflow_run", launch)
+            await workflow_scheduler.run_workflow_job(workflow.workflow_id)
+
+            launch.assert_awaited_once()
+            assert launch.await_args.kwargs["trigger_source"] == WorkflowRunTriggerEnum.SCHEDULE
+
+            updated = await workflow_crud_svr.get_by_id(db_id)
+            assert workflow_scheduler.MANUAL_NEXT_RUN_CONFIG_KEY not in (updated.trigger_config or {})
+            assert updated.next_run_at is not None
+            assert 6 <= updated.next_run_at.hour < 12
+            next_job = scheduler_manager_ist.scheduler.get_job(job_id)
+            assert next_job is not None
+            assert next_job.trigger.run_date.replace(tzinfo=None) == updated.next_run_at
+        finally:
+            workflow_scheduler.remove_workflow_job(workflow.workflow_id)
+            scheduler_manager_ist.shutdown(wait=False)
+
+    async def test_missed_manual_random_catches_up_after_restart(self, client, monkeypatch):
+        """停机期间错过手动指定时间：重启后立刻补跑一次，并恢复随机抽取"""
+        from datetime import datetime, timedelta
+        from unittest.mock import AsyncMock
+
+        from app.services.execution import workflow_runner, workflow_scheduler
+        from app.services.execution.crud_service import workflow_crud_svr
+        from app.scheduler_manager import scheduler_manager_ist
+
+        db_id = await self._create_scheduled_workflow("random", {"random_scope": "morning"})
+        workflow = await workflow_crud_svr.get_by_id(db_id)
+        past = datetime.now() - timedelta(minutes=10)
+        config = {
+            **(workflow.trigger_config or {}),
+            workflow_scheduler.MANUAL_NEXT_RUN_CONFIG_KEY: past.isoformat(),
+        }
+        await workflow_crud_svr.update(id=db_id, trigger_config=config)
+        await workflow_crud_svr.update_run_state(id=db_id, next_run_at=past)
+
+        job_id = workflow_scheduler.job_id_of(workflow.workflow_id)
+        scheduler_manager_ist.start()
+        try:
+            assert await workflow_scheduler.register_all_workflow_jobs() >= 1
+            job = scheduler_manager_ist.scheduler.get_job(job_id)
+            assert job is not None
+            assert abs((job.trigger.run_date.replace(tzinfo=None) - datetime.now()).total_seconds()) < 5
+
+            launch = AsyncMock(return_value="run-catch-up")
+            monkeypatch.setattr(workflow_runner, "launch_workflow_run", launch)
+            monkeypatch.setattr(workflow_scheduler, "launch_workflow_run", launch)
+            await workflow_scheduler.run_workflow_job(workflow.workflow_id)
+            launch.assert_awaited_once()
+
+            updated = await workflow_crud_svr.get_by_id(db_id)
+            assert workflow_scheduler.MANUAL_NEXT_RUN_CONFIG_KEY not in (updated.trigger_config or {})
+            assert 6 <= updated.next_run_at.hour < 12
+        finally:
+            workflow_scheduler.remove_workflow_job(workflow.workflow_id)
+            scheduler_manager_ist.shutdown(wait=False)

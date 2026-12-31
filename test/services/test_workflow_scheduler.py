@@ -2,15 +2,23 @@
 
 from datetime import datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 from app.models.database.workflow.models import UserWorkflow
+from app.scheduler_manager import scheduler_manager_ist
+from app.services.execution.crud_service import workflow_crud_svr
 from app.services.execution.workflow_scheduler import (
+    MANUAL_NEXT_RUN_CONFIG_KEY,
     RandomWindow,
     has_target_browser,
     is_schedulable,
+    parse_manual_next_run,
     pick_random_run_time,
     plan_random_next_run,
     resolve_random_window,
+    sync_workflow_job,
+    to_local_naive,
+    validate_manual_next_run,
     validate_random_config,
 )
 
@@ -203,3 +211,78 @@ def test_validate_random_config() -> None:
     assert validate_random_config({}) is not None
     assert validate_random_config({"random_scope": "bad"}) is not None
     assert validate_random_config({"random_scope": "custom", "start_hour": 10, "end_hour": 10}) is not None
+
+
+def test_validate_manual_next_run_requires_five_minutes_ahead() -> None:
+    now = datetime(2026, 12, 31, 10, 0, 30)
+    assert validate_manual_next_run(now + timedelta(minutes=5), now) is not None
+    assert validate_manual_next_run(now + timedelta(minutes=4), now) is not None
+    assert validate_manual_next_run(now, now) is not None
+    assert validate_manual_next_run(now + timedelta(minutes=5, seconds=1), now) is None
+    assert validate_manual_next_run(now + timedelta(hours=2), now) is None
+
+
+def test_parse_manual_next_run_and_local_naive() -> None:
+    naive = datetime(2026, 12, 31, 16, 30, 0)
+    config = {MANUAL_NEXT_RUN_CONFIG_KEY: naive.isoformat()}
+    assert parse_manual_next_run(config) == naive
+    assert parse_manual_next_run({}) is None
+    assert parse_manual_next_run({MANUAL_NEXT_RUN_CONFIG_KEY: "not-a-datetime"}) is None
+    assert parse_manual_next_run({MANUAL_NEXT_RUN_CONFIG_KEY: 123}) is None
+    assert to_local_naive(naive.astimezone()) == naive
+
+
+async def test_sync_workflow_job_reuses_future_manual_override(monkeypatch) -> None:
+    """服务重启后 cron / random 工作流都应复用未来的一次性手动指定时间"""
+    future = datetime.now() + timedelta(hours=2)
+    registered: list[datetime] = []
+    monkeypatch.setattr(
+        scheduler_manager_ist,
+        "add_date_job",
+        lambda run_date, **kwargs: registered.append(run_date),
+    )
+    update_run_state = AsyncMock()
+    monkeypatch.setattr(workflow_crud_svr, "update_run_state", update_run_state)
+
+    for trigger_type, config in (
+        ("random", {"random_scope": "morning", MANUAL_NEXT_RUN_CONFIG_KEY: future.isoformat()}),
+        ("cron", {"cron": "*/5 * * * *", MANUAL_NEXT_RUN_CONFIG_KEY: future.isoformat()}),
+    ):
+        registered.clear()
+        workflow = _workflow(
+            browser_id=11,
+            trigger_type=trigger_type,
+            trigger_config=config,
+            next_run_at=future,
+        )
+        assert await sync_workflow_job(workflow)
+        assert registered == [future]
+    update_run_state.assert_not_called()
+
+
+async def test_sync_workflow_job_clears_expired_manual_override(monkeypatch) -> None:
+    """停机期间错过的手动指定时间应清理标记并回到常规 cron 周期"""
+    past = datetime.now() - timedelta(hours=1)
+    cron_jobs: list[str] = []
+    monkeypatch.setattr(
+        scheduler_manager_ist,
+        "add_cron_job",
+        lambda cron_expression, **kwargs: cron_jobs.append(cron_expression),
+    )
+    updated_configs: list[dict] = []
+    monkeypatch.setattr(
+        workflow_crud_svr,
+        "update",
+        AsyncMock(side_effect=lambda **kwargs: updated_configs.append(kwargs["trigger_config"])),
+    )
+    monkeypatch.setattr(workflow_crud_svr, "update_run_state", AsyncMock())
+
+    workflow = _workflow(
+        browser_id=11,
+        trigger_type="cron",
+        trigger_config={"cron": "*/5 * * * *", MANUAL_NEXT_RUN_CONFIG_KEY: past.isoformat()},
+        next_run_at=past,
+    )
+    assert await sync_workflow_job(workflow)
+    assert cron_jobs == ["*/5 * * * *"]
+    assert MANUAL_NEXT_RUN_CONFIG_KEY not in updated_configs[0]

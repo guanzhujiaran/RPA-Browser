@@ -324,6 +324,15 @@ class WorkflowIdRequest(SQLModel):
     id: int = Field(description="工作流数据库 ID（雪花 int，字符串形式也接受）")
 
 
+class WorkflowSetNextRunRequest(SQLModel):
+    """手动指定下一次运行时间请求（一次性覆盖，须晚于当前时间 5 分钟以上）"""
+
+    id: int = Field(description="工作流数据库 ID（雪花 int）")
+    next_run_at: datetime = Field(
+        description="手动指定的下次运行时间（本地时间，须晚于当前时间 5 分钟以上）"
+    )
+
+
 class WorkflowDuplicateRequest(SQLModel):
     """复制工作流请求"""
 

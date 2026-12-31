@@ -86,6 +86,7 @@ from app.models.workflow.workflow_requests import (
     WorkflowRunNowRequest,
     WorkflowRunResumeRequest,
     WorkflowRunStopRequest,
+    WorkflowSetNextRunRequest,
     WorkflowSyncRequest,
     WorkflowUpdateRequest,
 )
@@ -120,6 +121,7 @@ __all__ = [
     "WorkflowExecuteRequest",
     "WorkflowDetailResponse",
     "WorkflowRandomizeResponse",
+    "WorkflowSetNextRunRequest",
     "WorkflowListItemResponse",
     "WorkflowCreateResponse",
     "WorkflowDuplicateResponse",

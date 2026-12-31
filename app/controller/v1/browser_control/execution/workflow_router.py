@@ -46,6 +46,10 @@ from app.services.execution.workflow_scheduler import (
     disable_workflow_schedule,
     resolve_random_window,
     reroll_random_next_run,
+    set_manual_next_run,
+    validate_manual_next_run,
+    extract_cron,
+    validate_cron,
     has_target_browser,
 )
 from app.services.execution.workflow_runner import (
@@ -74,6 +78,7 @@ from app.models.workflow.models import (
     WorkflowForkRequest,
     WorkflowForkResponse,
     WorkflowIdRequest,
+    WorkflowSetNextRunRequest,
     WorkflowRunDetailRequest,
     WorkflowSyncRequest,
     WorkflowSyncResponse,
@@ -693,6 +698,65 @@ async def randomize_workflow_next_run(
     except Exception as exc:  # noqa: BLE001
         logger.exception(f"重新随机下次运行时间失败: {existing.workflow_id}, {exc}")
         return error_response(ResponseCode.BUSINESS_ERROR, "重新随机下次运行时间失败")
+    return success_response(
+        WorkflowRandomizeResponse(
+            id=existing.id,
+            workflow_id=existing.workflow_id,
+            next_run_at=next_run,
+        )
+    )
+
+
+@router.post(
+    BrowserControlRouterPath.workflows_set_next_run,
+    summary="手动设置下一次运行时间",
+)
+async def set_workflow_next_run(
+    request: WorkflowSetNextRunRequest,
+    auth: AuthInfo = Depends(get_auth_info_from_header),
+) -> StandardResponse[WorkflowRandomizeResponse]:
+    """手动指定定时/随机工作流的下一次运行时间（须晚于当前时间 5 分钟以上）
+
+    一次性覆盖：到点执行后 cron 工作流恢复周期调度，随机工作流恢复按时间段随机；
+    前端「随机时间」按钮只在本地生成时间，提交同样走本接口。
+    """
+    existing = await workflow_crud_svr.get_by_id(request.id)
+    if not existing or str(existing.mid) != str(auth.mid):
+        return error_response(ResponseCode.WORKFLOW_NOT_FOUND, "工作流不存在或无权限")
+    if existing.is_banned:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR,
+            f"该工作流已被下架封禁（原因：{existing.ban_reason or '未提供'}），无法修改",
+        )
+    if existing.trigger_type not in ("cron", "random"):
+        return error_response(
+            ResponseCode.INVALID_PARAM, "仅定时/随机触发的工作流支持手动设置下次运行时间"
+        )
+    if existing.trigger_type == "random":
+        if resolve_random_window(existing.trigger_config) is None:
+            return error_response(
+                ResponseCode.INVALID_PARAM, "随机时间段配置缺失或非法，请先编辑工作流"
+            )
+    elif not validate_cron(extract_cron(existing) or ""):
+        return error_response(
+            ResponseCode.INVALID_PARAM, "cron 表达式缺失或非法，请先编辑工作流"
+        )
+    if not existing.is_enabled:
+        return error_response(
+            ResponseCode.BUSINESS_ERROR, "调度已暂停，请先恢复定时/随机调度"
+        )
+    if not has_target_browser(existing):
+        return error_response(
+            ResponseCode.BUSINESS_ERROR, "定时/随机运行必须指定执行目标浏览器"
+        )
+    time_error = validate_manual_next_run(request.next_run_at)
+    if time_error:
+        return error_response(ResponseCode.INVALID_PARAM, time_error)
+    try:
+        next_run = await set_manual_next_run(existing, request.next_run_at)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"手动设置下次运行时间失败: {existing.workflow_id}, {exc}")
+        return error_response(ResponseCode.BUSINESS_ERROR, "手动设置下次运行时间失败")
     return success_response(
         WorkflowRandomizeResponse(
             id=existing.id,
